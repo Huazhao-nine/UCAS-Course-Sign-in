@@ -1,10 +1,12 @@
 "use client";
 
 import { FormEvent, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { CourseNoteButton } from "./course-note";
 
 type CourseItem = {
 	id: string;
 	uuid: string;
+	courseId?: string;
 	courseName: string;
 	teacherName: string;
 	classroom: string;
@@ -53,7 +55,7 @@ type SavedCredentials = {
 	password: string;
 };
 
-const WEEK_SCHEDULE_CACHE_PREFIX = "ucas-week-schedule-cache-v1:";
+const WEEK_SCHEDULE_CACHE_PREFIX = "ucas-week-schedule-cache-v4:";
 const SAVED_CREDENTIALS_KEY = "ucas-saved-credentials-v1";
 // UCAS 的 get_timestamp.do 与 stu_scan_sign.action 运行在不同服务器上，
 // 两者时钟偏差约 3.5s。校准对齐了 timestamp API，需要减去缓冲才能被 sign API 接受。
@@ -128,7 +130,7 @@ function clearWeekScheduleCaches(): void {
 	try {
 		for (let index = window.localStorage.length - 1; index >= 0; index -= 1) {
 			const key = window.localStorage.key(index);
-			if (key?.startsWith(WEEK_SCHEDULE_CACHE_PREFIX)) window.localStorage.removeItem(key);
+			if (key && /^ucas-week-schedule-cache-v\d+:/.test(key)) window.localStorage.removeItem(key);
 		}
 	} catch {}
 }
@@ -249,6 +251,7 @@ export default function Home() {
 	const [keyword, setKeyword] = useState("");
 	const [courses, setCourses] = useState<CourseItem[]>([]);
 	const [weeklyDays, setWeeklyDays] = useState<WeekResponse["days"]>([]);
+	const [scheduleOwner, setScheduleOwner] = useState("");
 	const [scheduleView, setScheduleView] = useState<ScheduleView>("week");
 	const [weekCacheUpdatedAt, setWeekCacheUpdatedAt] = useState<number | null>(null);
 	const [statusKind, setStatusKind] = useState<StatusKind>("idle");
@@ -367,9 +370,21 @@ export default function Home() {
 
 	const hasCourses = courses.length > 0;
 	const hasWeeklyCourses = weeklyDays.some((day) => day.courses.length > 0);
+	const unmatchedCourses = scheduleView === "week"
+		? weeklyDays.flatMap((day) => day.courses.filter((course) => !getCoursePeriodRange(course)))
+		: dailySchedule.unmatched;
 	const queryAttempted = statusKind !== "idle";
 	const hasKeyword = keyword.trim().length > 0;
 	const emptyHelpText = hasKeyword ? "可先清空筛选词，再查看全部课程" : "检查日期是否为上课日，并确认学号与密码正确";
+
+	const renderCourseNote = (course: CourseItem) => scheduleOwner ? (
+		<CourseNoteButton
+			account={scheduleOwner}
+			courseId={course.courseId}
+			courseName={course.courseName}
+			teacherName={course.teacherName}
+		/>
+	) : null;
 
 	const queryCourses = async (skipWeekCache = false) => {
 		const compactDate = toYyyyMMdd(date);
@@ -378,6 +393,7 @@ export default function Home() {
 		if (scheduleView === "week" && !skipWeekCache && safeUsername) {
 			const cache = readWeekScheduleCache(safeUsername, weekStart);
 			if (cache) {
+				setScheduleOwner(safeUsername);
 				setCourses([]);
 				setWeeklyDays(attachScheduleDates(cache.days));
 				setWeekCacheUpdatedAt(cache.cachedAt);
@@ -413,6 +429,7 @@ export default function Home() {
 				return;
 			}
 
+			setScheduleOwner(safeUsername);
 			if (scheduleView === "week") {
 				const weekData = data as WeekResponse;
 				const cachedDays = weekData.days ?? [];
@@ -471,6 +488,7 @@ export default function Home() {
 	};
 
 	const refreshCoursesAfterSign = async (): Promise<{ ok: true; total: number } | { ok: false }> => {
+		const safeUsername = username.trim();
 		try {
 			const res = await fetch("/api/course-uuid/query", {
 				method: "POST",
@@ -478,7 +496,7 @@ export default function Home() {
 					"Content-Type": "application/json"
 				},
 				body: JSON.stringify({
-					username: username.trim(),
+					username: safeUsername,
 					password,
 					date: toYyyyMMdd(date),
 					week: scheduleView === "week"
@@ -490,11 +508,12 @@ export default function Home() {
 				return { ok: false };
 			}
 
+			setScheduleOwner(safeUsername);
 			if (scheduleView === "week") {
 				const weekData = data as WeekResponse;
 				const cachedDays = weekData.days ?? [];
 				setWeeklyDays(attachScheduleDates(cachedDays));
-				writeWeekScheduleCache(username.trim(), weekData.weekStart, cachedDays);
+				writeWeekScheduleCache(safeUsername, weekData.weekStart, cachedDays);
 				setWeekCacheUpdatedAt(Date.now());
 				return { ok: true, total: weekData.total ?? 0 };
 			}
@@ -734,7 +753,15 @@ export default function Home() {
 														const courseKey = `${day.date}-${course.id}-${course.uuid}`;
 														const signingThisCourse = signingCourseUuid === course.uuid;
 														return <article key={courseKey} style={{ gridColumn: dayIndex + 2, gridRow: `${range.start + 1} / ${range.end + 2}` }} className={`weekly-grid-course ${signed ? "weekly-grid-course--signed" : "weekly-grid-course--unsigned"}`}>
-															<div className="weekly-grid-course__content"><div><h3 title={course.courseName || ""}>{course.courseName || "--"}</h3><span>{signed ? "已签到" : "未签到"}</span></div><p>{course.classroom || "教室待课表接口提供"}</p><p>{course.teacherName || "--"}</p>{signed ? <button type="button" disabled className="weekly-grid-course__action">已签到</button> : <button type="button" onClick={() => onCourseSign(course)} disabled={loading || signingThisCourse} className="weekly-grid-course__action">{signingThisCourse ? "签到中..." : "点击签到"}</button>}</div>
+															<div className="weekly-grid-course__content">
+																<div><h3 title={course.courseName || ""}>{course.courseName || "--"}</h3><span>{signed ? "已签到" : "未签到"}</span></div>
+																<p>{course.classroom || "教室待课表接口提供"}</p>
+																<p>{course.teacherName || "--"}</p>
+																<div className="course-card-actions">
+																	<button type="button" onClick={() => onCourseSign(course)} disabled={loading || signed || signingThisCourse} className="weekly-grid-course__action">{signed ? "已签到" : signingThisCourse ? "签到中..." : "点击签到"}</button>
+																	{renderCourseNote(course)}
+																</div>
+															</div>
 														</article>;
 													}))}
 												</div>
@@ -767,14 +794,29 @@ export default function Home() {
 															<div className="flex items-start justify-between gap-2"><h3>{course.courseName || "--"}</h3><span>{signed ? "已签到" : "未签到"}</span></div>
 															<p>{course.teacherName || "--"} · {course.classroom || "教室待课表接口提供"}</p>
 															<p>{formatCoursePeriods(course)}</p>
-															<button type="button" onClick={() => onCourseSign(course)} disabled={loading || signed || signingThisCourse} className="action-btn action-btn--primary mt-3 min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60">{signingThisCourse ? "签到中..." : signed ? "已签到" : "签到"}</button>
+															<div className="course-card-actions mt-3">
+																<button type="button" onClick={() => onCourseSign(course)} disabled={loading || signed || signingThisCourse} className="action-btn action-btn--primary min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60">{signingThisCourse ? "签到中..." : signed ? "已签到" : "签到"}</button>
+																{renderCourseNote(course)}
+															</div>
 														</article>
 													);
 												})}
 											</div>
 										</div>
 									)}
-									{dailySchedule.unmatched.length > 0 ? <p className="text-xs text-[color:var(--muted)]">有 {dailySchedule.unmatched.length} 门课程的上课时间无法匹配至标准节次，未放入课表。</p> : null}
+									{unmatchedCourses.length > 0 ? (
+										<section aria-label="未排入课表的课程" className="rounded-xl border border-[color:var(--line)] p-3 text-xs">
+											<p className="text-[color:var(--muted)]">以下课程的上课时间无法匹配至标准节次</p>
+											<ul className="mt-2 space-y-2">
+												{unmatchedCourses.map((course, index) => (
+													<li key={`${course.id}-${course.uuid}-${index}`} className="flex items-center justify-between gap-2">
+														<span>{course.courseName || "未命名课程"}</span>
+														{renderCourseNote(course)}
+													</li>
+												))}
+											</ul>
+										</section>
+									) : null}
 
 								</div>
 							</div>

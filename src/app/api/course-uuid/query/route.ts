@@ -17,6 +17,7 @@ type LoginResponse = {
 type CourseItem = {
 	id?: string;
 	uuid?: string;
+	courseId?: string | number;
 	courseName?: string;
 	teacherName?: string;
 	classroom?: string;
@@ -247,10 +248,12 @@ function sanitizeCourse(item: CourseItem) {
 		item.address
 	];
 	const classroom = locationFields.find((value) => typeof value === "string" && value.trim())?.trim() ?? "";
+	const courseId = String(item.courseId ?? "").trim();
 
 	return {
 		id: item.id ?? "",
 		uuid: item.uuid ?? "",
+		courseId: /^[0-9]+$/.test(courseId) && courseId !== "0" ? courseId : undefined,
 		courseName: item.courseName ?? "",
 		teacherName: item.teacherName ?? "",
 		classroom,
