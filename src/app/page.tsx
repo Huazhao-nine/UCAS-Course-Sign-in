@@ -1,6 +1,8 @@
 "use client";
 
 import { FormEvent, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { GlassButton } from "@/components/liquid-glass/glass-button";
+import { GlassTabs } from "@/components/liquid-glass/glass-tabs";
 import { CourseNoteButton } from "./course-note";
 
 type CourseItem = {
@@ -41,8 +43,12 @@ type DirectSignResponse = {
 };
 
 type StatusKind = "idle" | "loading" | "success" | "error" | "info";
-type ScheduleView = "day" | "week";
 type ToastState = { kind: Exclude<StatusKind, "idle">; message: string };
+type ScheduleView = "day" | "week";
+const SCHEDULE_VIEWS = [
+	{ value: "week", label: "本周课表" },
+	{ value: "day", label: "当日课表" },
+] as const;
 
 type WeekScheduleCache = {
 	weekStart: string;
@@ -246,6 +252,7 @@ function buildDateTimeFromClock(dateInput: string, clockTime: string | null): Da
 export default function Home() {
 	const [username, setUsername] = useState(DEFAULT_TEST_USERNAME);
 	const [password, setPassword] = useState(DEFAULT_TEST_PASSWORD);
+	const [showPassword, setShowPassword] = useState(false);
 	const [rememberCredentials, setRememberCredentials] = useState(false);
 	const [date, setDate] = useState(getTodayInputDate);
 	const [keyword, setKeyword] = useState("");
@@ -254,27 +261,20 @@ export default function Home() {
 	const [scheduleOwner, setScheduleOwner] = useState("");
 	const [scheduleView, setScheduleView] = useState<ScheduleView>("week");
 	const [weekCacheUpdatedAt, setWeekCacheUpdatedAt] = useState<number | null>(null);
-	const [statusKind, setStatusKind] = useState<StatusKind>("idle");
+	const [queryFeedback, setQueryFeedback] = useState<ToastState | null>(null);
 	const [toast, setToast] = useState<ToastState | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [signingCourseUuid, setSigningCourseUuid] = useState("");
 	const toastTimerRef = useRef<number | null>(null);
 
 	const showToast = (kind: StatusKind, message: string) => {
-		if (toastTimerRef.current !== null) {
-			window.clearTimeout(toastTimerRef.current);
-		}
+		if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
 		if (kind === "idle") {
 			setToast(null);
 			return;
 		}
 		setToast({ kind, message });
 		toastTimerRef.current = window.setTimeout(() => setToast(null), kind === "error" ? 6500 : 4200);
-	};
-
-	const updateStatus = (kind: StatusKind, message: string) => {
-		setStatusKind(kind);
-		showToast(kind, message);
 	};
 
 	const updateActionStatus = (kind: StatusKind, message: string) => {
@@ -331,12 +331,8 @@ export default function Home() {
 		saveCredentials(username, password);
 	}, [rememberCredentials, username, password]);
 
-	useEffect(() => {
-		return () => {
-			if (toastTimerRef.current !== null) {
-				window.clearTimeout(toastTimerRef.current);
-			}
-		};
+	useEffect(() => () => {
+		if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
 	}, []);
 
 	const deferredKeyword = useDeferredValue(keyword);
@@ -373,7 +369,7 @@ export default function Home() {
 	const unmatchedCourses = scheduleView === "week"
 		? weeklyDays.flatMap((day) => day.courses.filter((course) => !getCoursePeriodRange(course)))
 		: dailySchedule.unmatched;
-	const queryAttempted = statusKind !== "idle";
+	const queryAttempted = queryFeedback !== null;
 	const hasKeyword = keyword.trim().length > 0;
 	const emptyHelpText = hasKeyword ? "可先清空筛选词，再查看全部课程" : "检查日期是否为上课日，并确认学号与密码正确";
 
@@ -387,6 +383,10 @@ export default function Home() {
 	) : null;
 
 	const queryCourses = async (skipWeekCache = false) => {
+		const reportStatus = (kind: ToastState["kind"], message: string) => {
+			setQueryFeedback({ kind, message });
+			if (skipWeekCache) showToast(kind, message);
+		};
 		const compactDate = toYyyyMMdd(date);
 		const safeUsername = username.trim();
 		const weekStart = getWeekStart(compactDate);
@@ -397,13 +397,13 @@ export default function Home() {
 				setCourses([]);
 				setWeeklyDays(attachScheduleDates(cache.days));
 				setWeekCacheUpdatedAt(cache.cachedAt);
-				updateStatus("success", `已载入本地缓存（${formatCachedAt(cache.cachedAt)}），可随时刷新本周`);
+				reportStatus("success", `已载入本地缓存（${formatCachedAt(cache.cachedAt)}），可随时刷新本周`);
 				return;
 			}
 		}
 
 		setLoading(true);
-		updateStatus("loading", "正在查询课程…");
+		reportStatus("loading", "正在查询课程…");
 
 		try {
 			const res = await fetch("/api/course-uuid/query", {
@@ -425,7 +425,7 @@ export default function Home() {
 				setCourses([]);
 				setWeeklyDays([]);
 				setWeekCacheUpdatedAt(null);
-				updateStatus("error", data.message ?? "查询失败，请重试");
+				reportStatus("error", data.message ?? "查询失败，请重试");
 				return;
 			}
 
@@ -437,19 +437,19 @@ export default function Home() {
 				setWeeklyDays(attachScheduleDates(cachedDays));
 				writeWeekScheduleCache(safeUsername, weekData.weekStart, cachedDays);
 				setWeekCacheUpdatedAt(Date.now());
-				updateStatus("success", `已查询到本周 ${weekData.total ?? 0} 门课程（${weekData.weekStart}-${weekData.weekEnd}）`);
+				reportStatus("success", `已查询到本周 ${weekData.total ?? 0} 门课程`);
 			} else {
 				const dayData = data as QueryResponse;
 				setWeeklyDays([]);
 				setWeekCacheUpdatedAt(null);
 				setCourses(dayData.courses ?? []);
-				updateStatus("success", `已查询到 ${dayData.total} 门课程（${dayData.date}）`);
+				reportStatus("success", `已查询到当天 ${dayData.total} 门课程`);
 			}
 		} catch {
 			setCourses([]);
 			setWeeklyDays([]);
 			setWeekCacheUpdatedAt(null);
-			updateStatus("error", "网络异常，请稍后重试");
+			reportStatus("error", "网络异常，请稍后重试");
 		} finally {
 			setLoading(false);
 		}
@@ -457,7 +457,18 @@ export default function Home() {
 
 	const onSubmit = (event: FormEvent<HTMLFormElement>) => {
 		event.preventDefault();
+		setShowPassword(false);
 		void queryCourses();
+	};
+
+	const changeScheduleView = (view: ScheduleView) => {
+		if (view === scheduleView) return;
+		setScheduleView(view);
+		setCourses([]);
+		setWeeklyDays([]);
+		setWeekCacheUpdatedAt(null);
+		setQueryFeedback(null);
+		showToast("idle", "");
 	};
 
 	const onClearWeekCache = () => {
@@ -482,6 +493,7 @@ export default function Home() {
 	const onClearSavedCredentials = () => {
 		clearSavedCredentials();
 		setRememberCredentials(false);
+		setShowPassword(false);
 		setUsername("");
 		setPassword("");
 		updateActionStatus("info", "已清除本机保存的账号和密码");
@@ -591,233 +603,257 @@ export default function Home() {
 
 	return (
 		<>
-			<div className="grain flex min-h-screen flex-col px-4 py-7 sm:px-10">
-				<main className="mx-auto w-full max-w-6xl">
+			<div className="course-app">
+				<main className="course-shell">
 					{toast ? (
-						<div className={`toast-notification toast-notification--${toast.kind}`} role="status" aria-live={toast.kind === "error" ? "assertive" : "polite"} aria-atomic="true">
+						<div className={`toast-notification toast-notification--${toast.kind}`} role={toast.kind === "error" ? "alert" : "status"}>
 							<p>{toast.message}</p>
 							<button type="button" onClick={() => setToast(null)} aria-label="关闭提示">×</button>
 						</div>
 					) : null}
-						<header className="mb-5">
+						<header className="course-masthead">
 							<a href="#main-content" className="sr-only focus:not-sr-only skip-link">
 								跳到主要内容
 							</a>
-							{/* <div className="mt-4">
-								<h1 className="max-w-4xl font-[var(--font-serif)] text-3xl leading-tight font-semibold sm:text-5xl">
-									UCAS Course Sign in
-								</h1>
-							</div> */}
+							<span className="course-masthead__mark" aria-hidden="true">UCAS</span>
+							<div>
+								<h1>课程签到</h1>
+								<p className="course-masthead__school">中国科学院大学</p>
+							</div>
 						</header>
 
 						<section
 							id="main-content"
-							className="panel query-workspace rounded-2xl p-5 sm:p-6"
+							className="course-workspace"
 						>
-							<form onSubmit={onSubmit}>
-								<div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
-									<div>
-											<h2 className="font-[var(--font-serif)] text-2xl font-semibold">查询本周课表</h2>
-									{/* <p className="text-xs tracking-[0.08em] uppercase text-[color:var(--green)]">
-												默认查询当前日期所在周；可在下方选择仅在本机浏览器保存
-									</p> */}
-									</div>
+							<form className="course-query" onSubmit={onSubmit} aria-labelledby="query-title">
+								<div className="course-query__heading">
+									<h2 id="query-title">查询课表</h2>
+									<GlassTabs<ScheduleView>
+										aria-label="课表查询范围"
+										options={SCHEDULE_VIEWS}
+										value={scheduleView}
+										onValueChange={changeScheduleView}
+										size="lg"
+										className="course-view-tabs"
+										highlightClassName="course-view-tabs__highlight"
+									/>
 								</div>
-								{/* <div className="usage-disclaimer mt-4" role="note" aria-label="使用声明与本机凭据提示">
-									<svg aria-hidden="true" viewBox="0 0 24 24">
-										<path d="M12 8.25v4.5m0 3h.008M10.03 3.36 2.67 16.1A2.25 2.25 0 0 0 4.62 19.5h14.76a2.25 2.25 0 0 0 1.95-3.4L13.97 3.36a2.25 2.25 0 0 0-3.94 0Z" />
-									</svg>
-									<div>
-										<strong>使用声明</strong>
-										<p>开启“记住”后，账号和密码会以浏览器本地存储保存（未额外加密），可随时清除。</p>
-									</div>
-								</div> */}
 
-								<div className="query-toolbar mt-4 grid gap-3 md:grid-cols-[minmax(150px,1fr)_minmax(150px,1fr)_minmax(150px,0.8fr)_auto] md:items-end">
-									<label className="block text-sm font-semibold">
-										学号
+								<div className="course-query__fields">
+									<div className="course-field">
+										<label htmlFor="student-id">学号</label>
 										<input
-											className="focus-ring input-surface mt-2 w-full rounded-xl border border-[color:var(--line)] px-4 py-2.5"
+											id="student-id"
+											className="course-input"
 											name="studentId"
 											value={username}
-											onChange={(e) => setUsername(e.target.value)}
+											onChange={(event) => setUsername(event.target.value)}
 											autoComplete="username"
+											autoCapitalize="none"
 											spellCheck={false}
 											required
 										/>
-									</label>
+									</div>
 
-									<label className="block text-sm font-semibold">
-										密码
-										<input
-											type="password"
-											className="focus-ring input-surface mt-2 w-full rounded-xl border border-[color:var(--line)] px-4 py-2.5"
-											name="password"
-											value={password}
-											onChange={(e) => setPassword(e.target.value)}
-											autoComplete="current-password"
-											required
-										/>
-									</label>
-
-									<label className="date-field block text-sm font-semibold">
-										日期
-										<div className="date-control mt-2">
+									<div className="course-field">
+										<label htmlFor="student-password">密码</label>
+										<div className="course-password-control">
 											<input
-												type="date"
-												className="date-input focus-ring input-surface w-full rounded-xl border border-[color:var(--line)] px-4 py-2.5"
-												name="courseDate"
-												value={date}
-												onChange={(e) => setDate(e.target.value)}
+												id="student-password"
+												className="course-input"
+												type={showPassword ? "text" : "password"}
+												name="password"
+												value={password}
+												onChange={(event) => setPassword(event.target.value)}
+												autoComplete="current-password"
+												autoCapitalize="none"
+												autoCorrect="off"
+												spellCheck={false}
 												required
 											/>
 											<button
 												type="button"
-												className="date-today-btn"
+												className="course-password-toggle"
+												aria-controls="student-password"
+												aria-label={showPassword ? "隐藏密码" : "显示密码"}
+												onClick={() => setShowPassword((visible) => !visible)}
+											>
+												{showPassword ? "隐藏" : "显示"}
+											</button>
+										</div>
+									</div>
+
+									<div className="course-field date-field">
+										<label htmlFor="course-date">日期</label>
+										<div className="course-date-control">
+											<input
+												type="date"
+												id="course-date"
+												className="course-input course-date-input"
+												name="courseDate"
+												value={date}
+												onChange={(event) => setDate(event.target.value)}
+												required
+											/>
+											<button
+												type="button"
+												className="course-quiet-button course-today-button"
 												onClick={() => setDate(getTodayInputDate())}
 												aria-label="将查询日期设为今天"
 											>
 												今天
 											</button>
 										</div>
-										{/* <span className="date-hint">当前查询：{date}</span> */}
-									</label>
+									</div>
 
-									<button
+									<GlassButton
+										material="tinted"
+										size="lg"
+										pull={false}
 										disabled={loading}
-										className="action-btn action-btn--primary min-h-11 w-full rounded-xl px-5 py-2.5 text-sm font-semibold md:w-auto"
+										className="course-query-submit"
 										type="submit"
+										aria-busy={loading}
 									>
-											{loading ? "查询中..." : scheduleView === "week" ? "查询本周课表" : "查询当天课程"}
-									</button>
+										{loading ? "查询中…" : scheduleView === "week" ? "查询本周课表" : "查询当天课程"}
+									</GlassButton>
 								</div>
-								<div className="credential-storage" aria-live="polite">
-									<label className="credential-storage__toggle">
-										<input
-											type="checkbox"
-											checked={rememberCredentials}
-											onChange={(event) => onRememberCredentialsChange(event.target.checked)}
-										/>
-										<span>在这台设备记住账号和密码</span>
-									</label>
-									{rememberCredentials ? (
-										<button type="button" onClick={onClearSavedCredentials} className="credential-storage__clear">
-											清除本机保存信息
-										</button>
-									) : null}
-									{/* <p>只适用于你本人可控制的浏览器；清除浏览器网站数据也会移除已保存信息。</p> */}
-								</div>
-								<div className="schedule-view-switch mt-3" role="group" aria-label="课表查询范围">
-										<button type="button" onClick={() => { setScheduleView("week"); setCourses([]); setWeeklyDays([]); setWeekCacheUpdatedAt(null); updateStatus("idle", "将查询选定日期所在周（周一至周日）的课程"); }} className={scheduleView === "week" ? "schedule-view-switch__option schedule-view-switch__option--active" : "schedule-view-switch__option"} aria-pressed={scheduleView === "week"}>本周课表</button>
-										<button type="button" onClick={() => { setScheduleView("day"); setCourses([]); setWeeklyDays([]); setWeekCacheUpdatedAt(null); updateStatus("idle", "将查询选定日期当天的课程"); }} className={scheduleView === "day" ? "schedule-view-switch__option schedule-view-switch__option--active" : "schedule-view-switch__option"} aria-pressed={scheduleView === "day"}>当日课表</button>
-										{/* <span>{scheduleView === "week" ? "默认查询当前日期所在周（周一至周日）" : "仅查询所选日期"}</span> */}
+								{queryFeedback && queryFeedback.kind !== "loading" ? (
+									<p
+										className="course-query__feedback"
+										role={queryFeedback.kind === "error" ? "alert" : "status"}
+									>
+										{queryFeedback.message}
+									</p>
+								) : null}
+								<div className="course-storage">
+									<div className="course-storage__row">
+										<label className="course-storage__toggle">
+											<input
+												type="checkbox"
+												checked={rememberCredentials}
+												aria-describedby={rememberCredentials ? "course-storage-help" : undefined}
+												onChange={(event) => onRememberCredentialsChange(event.target.checked)}
+											/>
+											<span>记住账号和密码</span>
+										</label>
+										{rememberCredentials ? (
+											<button type="button" className="course-quiet-button course-storage__clear" aria-label="清除本机保存的账号和密码" onClick={onClearSavedCredentials}>
+												清除保存
+											</button>
+										) : null}
+									</div>
+									{rememberCredentials ? <p className="course-storage__help" id="course-storage-help">仅保存在此浏览器，未额外加密。</p> : null}
 								</div>
 
 							</form>
 
-							<div className="schedule-section mt-6 border-t border-[color:var(--line)] pt-5">
-								<div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-									<h2 className="font-[var(--font-serif)] text-2xl font-semibold">{scheduleView === "week" ? "本周课表" : "当日课表"}</h2>
-									{scheduleView === "day" && hasCourses ? (
-										<input
-											className="focus-ring input-surface min-h-11 w-full rounded-xl border border-[color:var(--line)] px-4 py-2 text-sm md:w-auto md:min-w-[230px]"
-											name="courseFilter"
-											aria-label="筛选课程"
-											value={keyword}
-											onChange={(e) => setKeyword(e.target.value)}
-											placeholder="输入课程名或教师姓名进行筛选"
-										/>
-									) : null}
-									{scheduleView === "week" ? (
-										<div className="weekly-cache-actions">
-											{weekCacheUpdatedAt ? <span>缓存：{formatCachedAt(weekCacheUpdatedAt)}</span> : null}
-											<button type="button" className="action-btn action-btn--secondary min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold" disabled={loading} onClick={() => void queryCourses(true)}>刷新本周</button>
-											<button type="button" className="action-btn action-btn--quiet min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold" onClick={onClearWeekCache}>清除本地缓存</button>
-										</div>
-									) : null}
-								</div>
+							<div className="panel query-workspace course-timetable rounded-2xl p-5 sm:p-6">
+								<div className="schedule-section mt-6 border-t border-[color:var(--line)] pt-5">
+									<div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+										<h2 className="font-[var(--font-serif)] text-2xl font-semibold">{scheduleView === "week" ? "本周课表" : "当日课表"}</h2>
+										{scheduleView === "day" && hasCourses ? (
+											<input
+												className="focus-ring input-surface min-h-11 w-full rounded-xl border border-[color:var(--line)] px-4 py-2 text-sm md:w-auto md:min-w-[230px]"
+												name="courseFilter"
+												aria-label="筛选课程"
+												value={keyword}
+												onChange={(e) => setKeyword(e.target.value)}
+												placeholder="输入课程名或教师姓名进行筛选"
+											/>
+										) : null}
+										{scheduleView === "week" ? (
+											<div className="weekly-cache-actions">
+												{weekCacheUpdatedAt ? <span>缓存：{formatCachedAt(weekCacheUpdatedAt)}</span> : null}
+												<button type="button" className="action-btn action-btn--secondary min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold" disabled={loading} onClick={() => void queryCourses(true)}>刷新本周</button>
+												<button type="button" className="action-btn action-btn--quiet min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold" onClick={onClearWeekCache}>清除本地缓存</button>
+											</div>
+										) : null}
+									</div>
 
-								<div className="mt-4 space-y-3">
-									{scheduleView === "week" ? (
-										hasWeeklyCourses ? (
-											<div className="weekly-schedule-wrap" aria-label="本周课程时间表">
-												<div className="weekly-schedule-grid">
-													<div className="weekly-schedule-corner">节次</div>
-													{weeklyDays.map((day, index) => <div key={day.date} className={`weekly-schedule-day-header ${toDateInput(day.date) === date ? "weekly-schedule-day-header--today" : ""}`} style={{ gridColumn: index + 2 }}><strong>{formatWeekday(day.date)}</strong><span>{toDateInput(day.date).slice(5).replace("-", "/")}</span></div>)}
-													{PERIODS.map((period) => <div key={period.n} className="weekly-schedule-period" style={{ gridRow: period.n + 1 }}><strong>{period.n}</strong><span>{period.t}</span></div>)}
-													{PERIODS.flatMap((period) => weeklyDays.map((day, index) => <div key={`${day.date}-line-${period.n}`} className="weekly-schedule-line" style={{ gridColumn: index + 2, gridRow: period.n + 1 }} />))}
-													{weeklyDays.flatMap((day, dayIndex) => day.courses.map((course) => {
-														const range = getCoursePeriodRange(course);
-														if (!range) return null;
+									<div className="mt-4 space-y-3">
+										{scheduleView === "week" ? (
+											hasWeeklyCourses ? (
+												<div className="weekly-schedule-wrap" aria-label="本周课程时间表">
+													<div className="weekly-schedule-grid">
+														<div className="weekly-schedule-corner">节次</div>
+														{weeklyDays.map((day, index) => <div key={day.date} className={`weekly-schedule-day-header ${toDateInput(day.date) === date ? "weekly-schedule-day-header--today" : ""}`} style={{ gridColumn: index + 2 }}><strong>{formatWeekday(day.date)}</strong><span>{toDateInput(day.date).slice(5).replace("-", "/")}</span></div>)}
+														{PERIODS.map((period) => <div key={period.n} className="weekly-schedule-period" style={{ gridRow: period.n + 1 }}><strong>{period.n}</strong><span>{period.t}</span></div>)}
+														{PERIODS.flatMap((period) => weeklyDays.map((day, index) => <div key={`${day.date}-line-${period.n}`} className="weekly-schedule-line" style={{ gridColumn: index + 2, gridRow: period.n + 1 }} />))}
+														{weeklyDays.flatMap((day, dayIndex) => day.courses.map((course) => {
+															const range = getCoursePeriodRange(course);
+															if (!range) return null;
+															const signed = course.signStatus === "1";
+															const courseKey = `${day.date}-${course.id}-${course.uuid}`;
+															const signingThisCourse = signingCourseUuid === course.uuid;
+															return <article key={courseKey} style={{ gridColumn: dayIndex + 2, gridRow: `${range.start + 1} / ${range.end + 2}` }} className={`weekly-grid-course ${signed ? "weekly-grid-course--signed" : "weekly-grid-course--unsigned"}`}>
+																<div className="weekly-grid-course__content">
+																	<div><h3 title={course.courseName || ""}>{course.courseName || "--"}</h3><span>{signed ? "已签到" : "未签到"}</span></div>
+																	<p>{course.classroom || "教室待课表接口提供"}</p>
+																	<p>{course.teacherName || "--"}</p>
+																	<div className="course-card-actions">
+																		<button type="button" onClick={() => onCourseSign(course)} disabled={loading || signed || signingThisCourse} className="weekly-grid-course__action">{signed ? "已签到" : signingThisCourse ? "签到中..." : "点击签到"}</button>
+																		{renderCourseNote(course)}
+																	</div>
+																</div>
+															</article>;
+														}))}
+													</div>
+												</div>
+											) : <div className="clay-card rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-raised)] px-4 py-8 text-center text-sm text-[color:var(--green)]"><p>本周暂无课程数据</p>{queryAttempted ? <p className="mt-2 text-xs leading-5 text-[color:var(--muted)]">检查所选日期所在周是否为上课周，并确认学号与密码正确</p> : null}</div>
+										) : filteredCourses.length === 0 ? (
+											<div className="clay-card rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-raised)] px-4 py-8 text-center text-sm text-[color:var(--green)]">
+												<p>当天暂无课程数据</p>
+												{queryAttempted ? <p className="mt-2 text-xs leading-5 text-[color:var(--muted)]">{emptyHelpText}</p> : null}
+											</div>
+										) : (
+											<div className="daily-schedule-wrap overflow-x-auto rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-raised)]">
+												<div className="daily-schedule-header">
+													<span>节次</span>
+													{/* <span>{date} 当日课程</span> */}
+												</div>
+												<div className="daily-schedule-grid">
+													{PERIODS.map((period) => (
+														<div key={period.n} className="daily-schedule-period" style={{ gridRow: period.n }}>
+															<strong>第 {period.n} 节</strong>
+															<span>{period.t}</span>
+														</div>
+													))}
+													{PERIODS.map((period) => <div key={`line-${period.n}`} className="daily-schedule-line" style={{ gridRow: period.n }} />)}
+													{dailySchedule.scheduled.map(({ course, range }) => {
 														const signed = course.signStatus === "1";
-														const courseKey = `${day.date}-${course.id}-${course.uuid}`;
 														const signingThisCourse = signingCourseUuid === course.uuid;
-														return <article key={courseKey} style={{ gridColumn: dayIndex + 2, gridRow: `${range.start + 1} / ${range.end + 2}` }} className={`weekly-grid-course ${signed ? "weekly-grid-course--signed" : "weekly-grid-course--unsigned"}`}>
-															<div className="weekly-grid-course__content">
-																<div><h3 title={course.courseName || ""}>{course.courseName || "--"}</h3><span>{signed ? "已签到" : "未签到"}</span></div>
-																<p>{course.classroom || "教室待课表接口提供"}</p>
-																<p>{course.teacherName || "--"}</p>
-																<div className="course-card-actions">
-																	<button type="button" onClick={() => onCourseSign(course)} disabled={loading || signed || signingThisCourse} className="weekly-grid-course__action">{signed ? "已签到" : signingThisCourse ? "签到中..." : "点击签到"}</button>
+														return (
+															<article key={`${course.id}-${course.uuid}`} style={{ gridRow: `${range.start} / ${range.end + 1}` }} className={`daily-schedule-course ${signed ? "daily-schedule-course--signed" : "daily-schedule-course--unsigned"}`}>
+																<div className="flex items-start justify-between gap-2"><h3>{course.courseName || "--"}</h3><span>{signed ? "已签到" : "未签到"}</span></div>
+																<p>{course.teacherName || "--"} · {course.classroom || "教室待课表接口提供"}</p>
+																<p>{formatCoursePeriods(course)}</p>
+																<div className="course-card-actions mt-3">
+																	<button type="button" onClick={() => onCourseSign(course)} disabled={loading || signed || signingThisCourse} className="action-btn action-btn--primary min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60">{signingThisCourse ? "签到中..." : signed ? "已签到" : "签到"}</button>
 																	{renderCourseNote(course)}
 																</div>
-															</div>
-														</article>;
-													}))}
+															</article>
+														);
+													})}
 												</div>
 											</div>
-										) : <div className="clay-card rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-raised)] px-4 py-8 text-center text-sm text-[color:var(--green)]"><p>本周暂无课程数据</p>{queryAttempted ? <p className="mt-2 text-xs leading-5 text-[color:var(--muted)]">检查所选日期所在周是否为上课周，并确认学号与密码正确</p> : null}</div>
-									) : filteredCourses.length === 0 ? (
-										<div className="clay-card rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-raised)] px-4 py-8 text-center text-sm text-[color:var(--green)]">
-											<p>当天暂无课程数据</p>
-											{queryAttempted ? <p className="mt-2 text-xs leading-5 text-[color:var(--muted)]">{emptyHelpText}</p> : null}
-										</div>
-									) : (
-										<div className="daily-schedule-wrap overflow-x-auto rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-raised)]">
-											<div className="daily-schedule-header">
-												<span>节次</span>
-												{/* <span>{date} 当日课程</span> */}
-											</div>
-											<div className="daily-schedule-grid">
-												{PERIODS.map((period) => (
-													<div key={period.n} className="daily-schedule-period" style={{ gridRow: period.n }}>
-														<strong>第 {period.n} 节</strong>
-														<span>{period.t}</span>
-													</div>
-												))}
-												{PERIODS.map((period) => <div key={`line-${period.n}`} className="daily-schedule-line" style={{ gridRow: period.n }} />)}
-												{dailySchedule.scheduled.map(({ course, range }) => {
-													const signed = course.signStatus === "1";
-													const signingThisCourse = signingCourseUuid === course.uuid;
-													return (
-														<article key={`${course.id}-${course.uuid}`} style={{ gridRow: `${range.start} / ${range.end + 1}` }} className={`daily-schedule-course ${signed ? "daily-schedule-course--signed" : "daily-schedule-course--unsigned"}`}>
-															<div className="flex items-start justify-between gap-2"><h3>{course.courseName || "--"}</h3><span>{signed ? "已签到" : "未签到"}</span></div>
-															<p>{course.teacherName || "--"} · {course.classroom || "教室待课表接口提供"}</p>
-															<p>{formatCoursePeriods(course)}</p>
-															<div className="course-card-actions mt-3">
-																<button type="button" onClick={() => onCourseSign(course)} disabled={loading || signed || signingThisCourse} className="action-btn action-btn--primary min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60">{signingThisCourse ? "签到中..." : signed ? "已签到" : "签到"}</button>
-																{renderCourseNote(course)}
-															</div>
-														</article>
-													);
-												})}
-											</div>
-										</div>
-									)}
-									{unmatchedCourses.length > 0 ? (
-										<section aria-label="未排入课表的课程" className="rounded-xl border border-[color:var(--line)] p-3 text-xs">
-											<p className="text-[color:var(--muted)]">以下课程的上课时间无法匹配至标准节次</p>
-											<ul className="mt-2 space-y-2">
-												{unmatchedCourses.map((course, index) => (
-													<li key={`${course.id}-${course.uuid}-${index}`} className="flex items-center justify-between gap-2">
-														<span>{course.courseName || "未命名课程"}</span>
-														{renderCourseNote(course)}
-													</li>
-												))}
-											</ul>
-										</section>
-									) : null}
+										)}
+										{unmatchedCourses.length > 0 ? (
+											<section aria-label="未排入课表的课程" className="rounded-xl border border-[color:var(--line)] p-3 text-xs">
+												<p className="text-[color:var(--muted)]">以下课程的上课时间无法匹配至标准节次</p>
+												<ul className="mt-2 space-y-2">
+													{unmatchedCourses.map((course, index) => (
+														<li key={`${course.id}-${course.uuid}-${index}`} className="flex items-center justify-between gap-2">
+															<span>{course.courseName || "未命名课程"}</span>
+															{renderCourseNote(course)}
+														</li>
+													))}
+												</ul>
+											</section>
+										) : null}
 
+									</div>
 								</div>
 							</div>
 							</section>

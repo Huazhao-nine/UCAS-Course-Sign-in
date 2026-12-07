@@ -5,6 +5,10 @@ import nextTs from "eslint-config-next/typescript";
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
+  {
+    files: ["src/components/liquid-glass/dom-snapshot.ts"],
+    rules: { "prefer-const": "off" }, // Keep the imported Liquid Glass source identical to the registry.
+  },
   // Override default ignores of eslint-config-next.
   globalIgnores([
     // Default ignores of eslint-config-next:

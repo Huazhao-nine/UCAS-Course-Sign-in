@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { IBM_Plex_Mono, Noto_Sans_SC, Noto_Serif_SC } from "next/font/google";
+import { Noto_Sans_SC, Noto_Serif_SC } from "next/font/google";
 import Script from "next/script";
 import "./globals.css";
 
@@ -15,15 +15,9 @@ const notoSerif = Noto_Serif_SC({
 	weight: ["400", "600", "700"],
 });
 
-const ibmPlexMono = IBM_Plex_Mono({
-	variable: "--font-ibm-mono",
-	subsets: ["latin"],
-	weight: ["400", "500"],
-});
-
 export const metadata: Metadata = {
 	title: "UCAS Course Sign in",
-	description: "输入学号与密码，查询课程并生成实时刷新签到码（每5秒刷新，下载码10秒有效）",
+	description: "查询周课表或当日课程，查看签到状态并记录课程备注。",
 	icons: {
 		icon: "/ucas.svg",
 		shortcut: "/ucas.svg",
@@ -62,7 +56,7 @@ export default function RootLayout({
 		<html
 			lang="zh-CN"
 			suppressHydrationWarning
-			className={`${notoSans.variable} ${notoSerif.variable} ${ibmPlexMono.variable} h-full antialiased`}
+			className={`${notoSans.variable} ${notoSerif.variable} h-full antialiased`}
 		>
 			<body className="min-h-full flex flex-col">
 				<Script id="theme-init" strategy="beforeInteractive">
