@@ -40,9 +40,11 @@ const themeInitScript = `
 		var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
 		var resolved = mode === 'system' ? (prefersDark ? 'dark' : 'light') : mode;
 		document.documentElement.setAttribute('data-theme', resolved);
+		document.documentElement.setAttribute('data-theme-mode', mode);
 	} catch (e) {
 		var fallbackDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
 		document.documentElement.setAttribute('data-theme', fallbackDark ? 'dark' : 'light');
+		document.documentElement.setAttribute('data-theme-mode', 'system');
 	}
 })();
 `;

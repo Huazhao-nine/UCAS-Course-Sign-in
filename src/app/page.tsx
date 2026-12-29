@@ -1,263 +1,81 @@
 "use client";
 
 import { FormEvent, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { GlassButton } from "@/components/liquid-glass/glass-button";
-import { GlassTabs } from "@/components/liquid-glass/glass-tabs";
-import { CourseNoteButton } from "./course-note";
-
-type CourseItem = {
-	id: string;
-	uuid: string;
-	courseId?: string;
-	courseName: string;
-	teacherName: string;
-	classroom: string;
-	weekDay: string;
-	classBeginTime: string;
-	classEndTime: string;
-	signStatus: string;
-	scheduleDate?: string;
-};
-
-type QueryResponse = {
-	date: string;
-	total: number;
-	courses: CourseItem[];
-};
-
-type WeekResponse = {
-	weekStart: string;
-	weekEnd: string;
-	total: number;
-	days: Array<{ date: string; courses: CourseItem[] }>;
-};
-
-type DirectSignResponse = {
-	success?: boolean;
-	message?: string;
-	upstreamStatus?: string;
-	result?: {
-		stuSignId?: string;
-		stuSignStatus?: string;
-	};
-};
-
-type StatusKind = "idle" | "loading" | "success" | "error" | "info";
-type ToastState = { kind: Exclude<StatusKind, "idle">; message: string };
-type ScheduleView = "day" | "week";
-const SCHEDULE_VIEWS = [
-	{ value: "week", label: "本周课表" },
-	{ value: "day", label: "当日课表" },
-] as const;
-
-type WeekScheduleCache = {
-	weekStart: string;
-	cachedAt: number;
-	days: WeekResponse["days"];
-};
-
-type SavedCredentials = {
-	username: string;
-	password: string;
-};
-
-const WEEK_SCHEDULE_CACHE_PREFIX = "ucas-week-schedule-cache-v4:";
-const SAVED_CREDENTIALS_KEY = "ucas-saved-credentials-v1";
-// UCAS 的 get_timestamp.do 与 stu_scan_sign.action 运行在不同服务器上，
-// 两者时钟偏差约 3.5s。校准对齐了 timestamp API，需要减去缓冲才能被 sign API 接受。
-const SIGN_TIMESTAMP_BUFFER_MS = 3 * 1000;
+import { AutoSignDialog } from "@/components/schedule/auto-sign-dialog";
+import { CourseDetailDialog } from "@/components/schedule/course-detail-dialog";
+import { DailyScheduleGrid } from "@/components/schedule/daily-schedule-grid";
+import { QueryForm } from "@/components/schedule/query-form";
+import { ThemeToggle } from "@/components/schedule/theme-toggle";
+import { ToastNotification, type StatusKind, type ToastState } from "@/components/schedule/toast-notification";
+import { UnmatchedCourses } from "@/components/schedule/unmatched-courses";
+import { UpcomingCourseBar } from "@/components/schedule/upcoming-course-bar";
+import { WeeklyScheduleGrid } from "@/components/schedule/weekly-schedule-grid";
+import { useAutoSign } from "@/hooks/use-auto-sign";
+import { useServerTimeOffset } from "@/hooks/use-server-time";
+import {
+	clearSavedCredentials,
+	clearWeekScheduleCaches,
+	formatCachedAt,
+	readSavedCredentials,
+	readWeekScheduleCache,
+	saveCredentials,
+	writeWeekScheduleCache,
+} from "@/lib/client/storage";
+import {
+	attachScheduleDates,
+	formatWeekday,
+	getCoursePeriodRange,
+	getCourseSignWindow,
+	getTodayInputDate,
+	getWeekStart,
+	isWithinSignWindow,
+	layoutDayCourses,
+	mergeDuplicateCourseSessions,
+	shiftInputDate,
+	SIGN_TIMESTAMP_BUFFER_MS,
+	summarizeScheduleHighlights,
+	toDateInput,
+	toYyyyMMdd,
+} from "@/lib/ucas/schedule";
+import type {
+	CourseItem,
+	DirectSignResponse,
+	QueryResponse,
+	ScheduleView,
+	WeekResponse,
+	WeekScheduleDay,
+} from "@/lib/ucas/types";
 
 const DEFAULT_TEST_USERNAME = (process.env.NEXT_PUBLIC_UCAS_TEST_USERNAME ?? "").trim();
 const DEFAULT_TEST_PASSWORD = process.env.NEXT_PUBLIC_UCAS_TEST_PASSWORD ?? "";
-const PERIODS = [
-	{ n: 1, t: "8:30-9:15" },
-	{ n: 2, t: "9:20-10:05" },
-	{ n: 3, t: "10:25-11:10" },
-	{ n: 4, t: "11:15-12:00" },
-	{ n: 5, t: "13:30-14:15" },
-	{ n: 6, t: "14:20-15:05" },
-	{ n: 7, t: "15:25-16:10" },
-	{ n: 8, t: "16:15-17:00" },
-	{ n: 9, t: "17:05-17:50" },
-	{ n: 10, t: "18:30-19:15" },
-	{ n: 11, t: "19:20-20:05" },
-	{ n: 12, t: "20:15-21:00" },
-	{ n: 13, t: "21:05-21:50" }
+
+const SCHEDULE_VIEWS = [
+	{ value: "week", label: "周课表" },
+	{ value: "day", label: "日课表" },
 ] as const;
 
-function toYyyyMMdd(dateInput: string): string {
-	return dateInput.replace(/-/g, "");
+function formatAccountChipLabel(account: string): string {
+	const trimmed = account.trim();
+	if (!trimmed) return "账号";
+	return trimmed.replace(/@(?:mails\.)?ucas\.ac\.cn$/i, "");
 }
 
-function toDateInput(compactDate: string): string {
-	return `${compactDate.slice(0, 4)}-${compactDate.slice(4, 6)}-${compactDate.slice(6, 8)}`;
-}
-
-function formatWeekday(compactDate: string): string {
-	const value = new Date(`${toDateInput(compactDate)}T12:00:00`);
-	return ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][value.getDay()] ?? "";
-}
-
-function attachScheduleDates(days: WeekResponse["days"]): WeekResponse["days"] {
-	return days.map((day) => ({
-		...day,
-		courses: day.courses.map((course) => ({ ...course, scheduleDate: toDateInput(day.date) }))
-	}));
-}
-
-function getWeekCacheKey(username: string, weekStart: string): string {
-	let hash = 2166136261;
-	for (const char of username.trim()) {
-		hash ^= char.charCodeAt(0);
-		hash = Math.imul(hash, 16777619);
-	}
-	return `${WEEK_SCHEDULE_CACHE_PREFIX}${(hash >>> 0).toString(36)}:${weekStart}`;
-}
-
-function readWeekScheduleCache(username: string, weekStart: string): WeekScheduleCache | null {
-	try {
-		const raw = window.localStorage.getItem(getWeekCacheKey(username, weekStart));
-		if (!raw) return null;
-		const cache = JSON.parse(raw) as WeekScheduleCache;
-		if (!Array.isArray(cache.days) || cache.weekStart !== weekStart || typeof cache.cachedAt !== "number") return null;
-		return cache;
-	} catch {
-		return null;
-	}
-}
-
-function writeWeekScheduleCache(username: string, weekStart: string, days: WeekResponse["days"]): void {
-	try {
-		window.localStorage.setItem(getWeekCacheKey(username, weekStart), JSON.stringify({ weekStart, cachedAt: Date.now(), days } satisfies WeekScheduleCache));
-	} catch {}
-}
-
-function clearWeekScheduleCaches(): void {
-	try {
-		for (let index = window.localStorage.length - 1; index >= 0; index -= 1) {
-			const key = window.localStorage.key(index);
-			if (key && /^ucas-week-schedule-cache-v\d+:/.test(key)) window.localStorage.removeItem(key);
-		}
-	} catch {}
-}
-
-function readSavedCredentials(): SavedCredentials | null {
-	try {
-		const raw = window.localStorage.getItem(SAVED_CREDENTIALS_KEY);
-		if (!raw) return null;
-		const credentials = JSON.parse(raw) as SavedCredentials;
-		if (typeof credentials.username !== "string" || typeof credentials.password !== "string" || !credentials.username.trim() || !credentials.password) {
-			return null;
-		}
-		return { username: credentials.username.trim(), password: credentials.password };
-	} catch {
-		return null;
-	}
-}
-
-function saveCredentials(username: string, password: string): void {
-	try {
-		window.localStorage.setItem(SAVED_CREDENTIALS_KEY, JSON.stringify({ username: username.trim(), password } satisfies SavedCredentials));
-	} catch {}
-}
-
-function clearSavedCredentials(): void {
-	try {
-		window.localStorage.removeItem(SAVED_CREDENTIALS_KEY);
-	} catch {}
-}
-
-function formatCachedAt(timestamp: number): string {
-	return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" }).format(timestamp);
-}
-
-function getWeekStart(compactDate: string): string {
-	const value = new Date(`${toDateInput(compactDate)}T12:00:00`);
-	value.setDate(value.getDate() - ((value.getDay() + 6) % 7));
-	return `${value.getFullYear()}${String(value.getMonth() + 1).padStart(2, "0")}${String(value.getDate()).padStart(2, "0")}`;
-}
-
-function getTodayInputDate(): string {
-	const now = new Date();
-	const offset = now.getTimezoneOffset() * 60000;
-	return new Date(now.getTime() - offset).toISOString().slice(0, 10);
-}
-
-function parseClockToMinutes(value: string): number {
-	const match = String(value || "").match(/(\d{1,2}):(\d{2})/);
-	if (!match) {
-		return 0;
-	}
-	return Number(match[1]) * 60 + Number(match[2]);
-}
-
-type CoursePeriodRange = {
-	start: number;
-	end: number;
+type QueryOptions = {
+	targetDate?: string;
+	targetView?: ScheduleView;
+	skipWeekCache?: boolean;
 };
-
-function getCoursePeriodRange(course: CourseItem): CoursePeriodRange | null {
-	const start = parseClockToMinutes(course.classBeginTime);
-	const end = parseClockToMinutes(course.classEndTime);
-	if (!start || !end || end <= start) {
-		return null;
-	}
-
-	const matched = PERIODS.filter((period) => {
-		const [periodStart, periodEnd] = period.t.split("-").map(parseClockToMinutes);
-		return start < periodEnd && end > periodStart;
-	});
-	if (matched.length === 0) {
-		return null;
-	}
-
-	return { start: matched[0].n, end: matched[matched.length - 1].n };
-}
-
-function formatCoursePeriods(course: CourseItem): string {
-	const range = getCoursePeriodRange(course);
-	if (!range) {
-		return "--";
-	}
-
-	const first = PERIODS[range.start - 1];
-	const last = PERIODS[range.end - 1];
-	const lesson = first.n === last.n ? `第 ${first.n} 节` : `第 ${first.n}-${last.n} 节`;
-	return `${lesson}（${first.t}${first.n === last.n ? "" : `-${last.t.split("-")[1]}`}）`;
-}
-
-function extractClockTime(value: string): string | null {
-	if (!value) {
-		return null;
-	}
-	const timeMatch = value.match(/(\d{2}:\d{2}(?::\d{2})?)$/);
-	if (!timeMatch) {
-		return null;
-	}
-	return timeMatch[1].length === 5 ? `${timeMatch[1]}:00` : timeMatch[1];
-}
-
-function buildDateTimeFromClock(dateInput: string, clockTime: string | null): Date | null {
-	if (!clockTime) {
-		return null;
-	}
-
-	const parsed = new Date(`${dateInput}T${clockTime}`);
-	if (Number.isNaN(parsed.getTime())) {
-		return null;
-	}
-	return parsed;
-}
 
 export default function Home() {
 	const [username, setUsername] = useState(DEFAULT_TEST_USERNAME);
 	const [password, setPassword] = useState(DEFAULT_TEST_PASSWORD);
 	const [showPassword, setShowPassword] = useState(false);
 	const [rememberCredentials, setRememberCredentials] = useState(false);
+	const [queryCollapsed, setQueryCollapsed] = useState(false);
 	const [date, setDate] = useState(getTodayInputDate);
 	const [keyword, setKeyword] = useState("");
 	const [courses, setCourses] = useState<CourseItem[]>([]);
-	const [weeklyDays, setWeeklyDays] = useState<WeekResponse["days"]>([]);
+	const [weeklyDays, setWeeklyDays] = useState<WeekScheduleDay[]>([]);
 	const [scheduleOwner, setScheduleOwner] = useState("");
 	const [scheduleView, setScheduleView] = useState<ScheduleView>("week");
 	const [weekCacheUpdatedAt, setWeekCacheUpdatedAt] = useState<number | null>(null);
@@ -265,7 +83,13 @@ export default function Home() {
 	const [toast, setToast] = useState<ToastState | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [signingCourseUuid, setSigningCourseUuid] = useState("");
+	const [selectedCourseKey, setSelectedCourseKey] = useState<string | null>(null);
+	const [autoSignOpen, setAutoSignOpen] = useState(false);
 	const toastTimerRef = useRef<number | null>(null);
+
+	const autoSign = useAutoSign();
+	const { serverNowMs, getServerTimeOffset, getCachedServerNow } = useServerTimeOffset();
+	const todayDate = useMemo(() => getTodayInputDate(new Date(serverNowMs)), [serverNowMs]);
 
 	const showToast = (kind: StatusKind, message: string) => {
 		if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
@@ -281,49 +105,26 @@ export default function Home() {
 		showToast(kind, message);
 	};
 
-	const timeOffsetRef = useRef<{ offset: number; fetchedAt: number } | null>(null);
-	const OFFSET_TTL_MS = 30 * 1000;
-
-	const getServerTimeOffset = async (): Promise<number> => {
-		const cached = timeOffsetRef.current;
-		if (cached && Date.now() - cached.fetchedAt < OFFSET_TTL_MS) {
-			return cached.offset;
-		}
-
-		try {
-			const start = Date.now();
-			const res = await fetch("/api/course-uuid/timestamp", {
-				cache: "no-store"
-			});
-			if (!res.ok) {
-				throw new Error();
-			}
-			const data = await res.json();
-			if (data.success && typeof data.timestamp === "number") {
-				const latency = Math.max(0, Date.now() - start);
-				const serverTime = data.timestamp + Math.floor(latency / 2);
-				const offset = serverTime - Date.now();
-				timeOffsetRef.current = { offset, fetchedAt: Date.now() };
-				return offset;
-			}
-		} catch {}
-
-		// 校准失败：优先用过期的缓存降级
-		if (cached) return cached.offset;
-		timeOffsetRef.current = { offset: 0, fetchedAt: Date.now() };
-		return 0;
-	};
-
-	useEffect(() => {
-		void getServerTimeOffset();
-	}, []);
-
 	useEffect(() => {
 		const saved = readSavedCredentials();
 		if (!saved) return;
 		setUsername(saved.username);
 		setPassword(saved.password);
 		setRememberCredentials(true);
+
+		const initialWeekStart = getWeekStart(toYyyyMMdd(getTodayInputDate()));
+		const cache = readWeekScheduleCache(saved.username, initialWeekStart);
+		if (cache) {
+			setScheduleOwner(saved.username);
+			setCourses([]);
+			setWeeklyDays(attachScheduleDates(cache.days));
+			setWeekCacheUpdatedAt(cache.cachedAt);
+			setQueryCollapsed(true);
+			setQueryFeedback({
+				kind: "success",
+				message: `已自动载入本地缓存（${formatCachedAt(cache.cachedAt)}）`,
+			});
+		}
 	}, []);
 
 	useEffect(() => {
@@ -331,9 +132,12 @@ export default function Home() {
 		saveCredentials(username, password);
 	}, [rememberCredentials, username, password]);
 
-	useEffect(() => () => {
-		if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-	}, []);
+	useEffect(
+		() => () => {
+			if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+		},
+		[],
+	);
 
 	const deferredKeyword = useDeferredValue(keyword);
 
@@ -342,62 +146,134 @@ export default function Home() {
 		if (!word) {
 			return courses;
 		}
-		return courses.filter((item) => {
-			return item.courseName.toLowerCase().includes(word) || item.teacherName.toLowerCase().includes(word);
-		});
+		return courses.filter(
+			(item) => item.courseName.toLowerCase().includes(word) || item.teacherName.toLowerCase().includes(word),
+		);
 	}, [courses, deferredKeyword]);
 
-	const dailySchedule = useMemo(() => {
-		const scheduled: Array<{ course: CourseItem; range: CoursePeriodRange }> = [];
-		const unmatched: CourseItem[] = [];
+	const dailyLayout = useMemo(() => layoutDayCourses(filteredCourses), [filteredCourses]);
 
-		for (const course of filteredCourses) {
-			const range = getCoursePeriodRange(course);
-			if (range) {
-				scheduled.push({ course, range });
-			} else {
-				unmatched.push(course);
-			}
-		}
+	const allLoadedCourses = useMemo(
+		() => (scheduleView === "week" ? weeklyDays.flatMap((day) => day.courses) : courses),
+		[scheduleView, weeklyDays, courses],
+	);
 
-		scheduled.sort((a, b) => a.range.start - b.range.start || a.range.end - b.range.end);
-		return { scheduled, unmatched };
-	}, [filteredCourses]);
+	const selectedCourse = useMemo(() => {
+		if (!selectedCourseKey) return null;
+		return allLoadedCourses.find((course) => `${course.id}-${course.uuid}` === selectedCourseKey) ?? null;
+	}, [allLoadedCourses, selectedCourseKey]);
+
+	const highlightSummary = useMemo(
+		() => summarizeScheduleHighlights(allLoadedCourses, date, serverNowMs),
+		[allLoadedCourses, date, serverNowMs],
+	);
 
 	const hasCourses = courses.length > 0;
-	const hasWeeklyCourses = weeklyDays.some((day) => day.courses.length > 0);
-	const unmatchedCourses = scheduleView === "week"
-		? weeklyDays.flatMap((day) => day.courses.filter((course) => !getCoursePeriodRange(course)))
-		: dailySchedule.unmatched;
+	const hasAnyLoadedSchedule = weeklyDays.length > 0 || courses.length > 0;
+	const unmatchedCourses =
+		scheduleView === "week"
+			? weeklyDays.flatMap((day) => day.courses.filter((course) => !getCoursePeriodRange(course)))
+			: dailyLayout.unmatched;
 	const queryAttempted = queryFeedback !== null;
 	const hasKeyword = keyword.trim().length > 0;
 	const emptyHelpText = hasKeyword ? "可先清空筛选词，再查看全部课程" : "检查日期是否为上课日，并确认学号与密码正确";
 
-	const renderCourseNote = (course: CourseItem) => scheduleOwner ? (
-		<CourseNoteButton
-			account={scheduleOwner}
-			courseId={course.courseId}
-			courseName={course.courseName}
-			teacherName={course.teacherName}
-		/>
-	) : null;
+	const scheduleTitle = useMemo(() => {
+		if (scheduleView === "week") {
+			const compactStart = weeklyDays.length >= 7 ? weeklyDays[0].date : getWeekStart(toYyyyMMdd(date));
+			const startInput = toDateInput(compactStart);
+			const endInput = weeklyDays.length >= 7 ? toDateInput(weeklyDays[6].date) : shiftInputDate(startInput, 6);
+			const startYear = startInput.slice(0, 4);
+			const endYear = endInput.slice(0, 4);
+			return {
+				primary: `${startInput.slice(5).replace("-", "/")} – ${endInput.slice(5).replace("-", "/")}`,
+				secondary: startYear === endYear ? `${startYear} 年` : `${startYear}–${endYear}`,
+			};
+		}
+		return {
+			primary: `${date.slice(5).replace("-", " 月 ")} 日`,
+			secondary: `${date.slice(0, 4)} · ${formatWeekday(toYyyyMMdd(date))}`,
+		};
+	}, [scheduleView, weeklyDays, date]);
 
-	const queryCourses = async (skipWeekCache = false) => {
+	const fetchScheduleFromApi = async (
+		safeUsername: string,
+		safePassword: string,
+		targetDate: string,
+		targetView: ScheduleView,
+	) => {
+		const res = await fetch("/api/course-uuid/query", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				username: safeUsername,
+				password: safePassword,
+				date: toYyyyMMdd(targetDate),
+				week: targetView === "week",
+			}),
+		});
+
+		const data = (await res.json()) as (QueryResponse | WeekResponse) & { message?: string };
+		return { res, data };
+	};
+
+	const applyScheduleData = (
+		safeUsername: string,
+		targetView: ScheduleView,
+		data: QueryResponse | WeekResponse,
+	): number => {
+		setScheduleOwner(safeUsername);
+		if (targetView === "week") {
+			const weekData = data as WeekResponse;
+			const cachedDays = weekData.days ?? [];
+			const mergedDays = attachScheduleDates(cachedDays);
+			setCourses([]);
+			setWeeklyDays(mergedDays);
+			writeWeekScheduleCache(safeUsername, weekData.weekStart, cachedDays);
+			setWeekCacheUpdatedAt(Date.now());
+			return mergedDays.reduce((sum, day) => sum + day.courses.length, 0);
+		}
+
+		const dayData = data as QueryResponse;
+		const mergedCourses = mergeDuplicateCourseSessions(dayData.courses ?? [], date);
+		setWeeklyDays([]);
+		setWeekCacheUpdatedAt(null);
+		setCourses(mergedCourses);
+		return mergedCourses.length;
+	};
+
+	const queryCourses = async (options: QueryOptions = {}) => {
+		const targetDate = options.targetDate ?? date;
+		const targetView = options.targetView ?? scheduleView;
+		const skipWeekCache = options.skipWeekCache ?? false;
+		const safeUsername = username.trim();
+		const safePassword = password;
+
 		const reportStatus = (kind: ToastState["kind"], message: string) => {
 			setQueryFeedback({ kind, message });
 			if (skipWeekCache) showToast(kind, message);
 		};
-		const compactDate = toYyyyMMdd(date);
-		const safeUsername = username.trim();
+
+		if (!safeUsername || !safePassword) {
+			setQueryCollapsed(false);
+			reportStatus("error", "请先输入学号和密码");
+			return;
+		}
+
+		const compactDate = toYyyyMMdd(targetDate);
 		const weekStart = getWeekStart(compactDate);
-		if (scheduleView === "week" && !skipWeekCache && safeUsername) {
+
+		if (targetView === "week" && !skipWeekCache) {
 			const cache = readWeekScheduleCache(safeUsername, weekStart);
 			if (cache) {
 				setScheduleOwner(safeUsername);
 				setCourses([]);
 				setWeeklyDays(attachScheduleDates(cache.days));
 				setWeekCacheUpdatedAt(cache.cachedAt);
-				reportStatus("success", `已载入本地缓存（${formatCachedAt(cache.cachedAt)}），可随时刷新本周`);
+				setQueryCollapsed(true);
+				reportStatus("success", `已载入本地缓存（${formatCachedAt(cache.cachedAt)}）`);
 				return;
 			}
 		}
@@ -406,49 +282,25 @@ export default function Home() {
 		reportStatus("loading", "正在查询课程…");
 
 		try {
-			const res = await fetch("/api/course-uuid/query", {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json"
-				},
-				body: JSON.stringify({
-					username: safeUsername,
-					password,
-					date: compactDate,
-					week: scheduleView === "week"
-				})
-			});
-
-			const data = (await res.json()) as (QueryResponse | WeekResponse) & { message?: string };
+			const { res, data } = await fetchScheduleFromApi(safeUsername, safePassword, targetDate, targetView);
 
 			if (!res.ok) {
 				setCourses([]);
 				setWeeklyDays([]);
 				setWeekCacheUpdatedAt(null);
+				setQueryCollapsed(false);
 				reportStatus("error", data.message ?? "查询失败，请重试");
 				return;
 			}
 
-			setScheduleOwner(safeUsername);
-			if (scheduleView === "week") {
-				const weekData = data as WeekResponse;
-				const cachedDays = weekData.days ?? [];
-				setCourses([]);
-				setWeeklyDays(attachScheduleDates(cachedDays));
-				writeWeekScheduleCache(safeUsername, weekData.weekStart, cachedDays);
-				setWeekCacheUpdatedAt(Date.now());
-				reportStatus("success", `已查询到本周 ${weekData.total ?? 0} 门课程`);
-			} else {
-				const dayData = data as QueryResponse;
-				setWeeklyDays([]);
-				setWeekCacheUpdatedAt(null);
-				setCourses(dayData.courses ?? []);
-				reportStatus("success", `已查询到当天 ${dayData.total} 门课程`);
-			}
+			const total = applyScheduleData(safeUsername, targetView, data);
+			setQueryCollapsed(true);
+			reportStatus("success", targetView === "week" ? `已查询到本周 ${total} 门课程` : `已查询到当天 ${total} 门课程`);
 		} catch {
 			setCourses([]);
 			setWeeklyDays([]);
 			setWeekCacheUpdatedAt(null);
+			setQueryCollapsed(false);
 			reportStatus("error", "网络异常，请稍后重试");
 		} finally {
 			setLoading(false);
@@ -461,14 +313,64 @@ export default function Home() {
 		void queryCourses();
 	};
 
-	const changeScheduleView = (view: ScheduleView) => {
-		if (view === scheduleView) return;
-		setScheduleView(view);
+	const changeScheduleView = (nextView: ScheduleView) => {
+		if (nextView === scheduleView) return;
+		setScheduleView(nextView);
+		setKeyword("");
+		showToast("idle", "");
+
+		const safeUsername = username.trim();
+		const compactDate = toYyyyMMdd(date);
+
+		if (nextView === "day") {
+			const matchedDay = weeklyDays.find((day) => day.date === compactDate);
+			if (matchedDay) {
+				setCourses(matchedDay.courses);
+				setQueryFeedback({ kind: "success", message: `已从本周课表载入当天 ${matchedDay.courses.length} 门课程` });
+				return;
+			}
+			setCourses([]);
+			if (safeUsername && password) {
+				void queryCourses({ targetView: "day", targetDate: date });
+			} else {
+				setQueryFeedback(null);
+			}
+			return;
+		}
+
+		const targetWeekStart = getWeekStart(compactDate);
+		if (weeklyDays.length >= 7 && weeklyDays[0]?.date === targetWeekStart) {
+			setCourses([]);
+			return;
+		}
+
+		if (safeUsername) {
+			const cache = readWeekScheduleCache(safeUsername, targetWeekStart);
+			if (cache) {
+				setScheduleOwner(safeUsername);
+				setCourses([]);
+				setWeeklyDays(attachScheduleDates(cache.days));
+				setWeekCacheUpdatedAt(cache.cachedAt);
+				setQueryFeedback({ kind: "success", message: `已载入本地缓存（${formatCachedAt(cache.cachedAt)}）` });
+				return;
+			}
+		}
+
 		setCourses([]);
 		setWeeklyDays([]);
 		setWeekCacheUpdatedAt(null);
-		setQueryFeedback(null);
-		showToast("idle", "");
+		if (safeUsername && password) {
+			void queryCourses({ targetView: "week", targetDate: date });
+		} else {
+			setQueryFeedback(null);
+		}
+	};
+
+	const navigateDate = (nextDate: string) => {
+		setDate(nextDate);
+		if (username.trim() && password) {
+			void queryCourses({ targetDate: nextDate, targetView: scheduleView });
+		}
 	};
 
 	const onClearWeekCache = () => {
@@ -496,42 +398,19 @@ export default function Home() {
 		setShowPassword(false);
 		setUsername("");
 		setPassword("");
+		setQueryCollapsed(false);
 		updateActionStatus("info", "已清除本机保存的账号和密码");
 	};
 
 	const refreshCoursesAfterSign = async (): Promise<{ ok: true; total: number } | { ok: false }> => {
 		const safeUsername = username.trim();
 		try {
-			const res = await fetch("/api/course-uuid/query", {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json"
-				},
-				body: JSON.stringify({
-					username: safeUsername,
-					password,
-					date: toYyyyMMdd(date),
-					week: scheduleView === "week"
-				})
-			});
-
-			const data = (await res.json()) as (QueryResponse | WeekResponse) & { message?: string };
+			const { res, data } = await fetchScheduleFromApi(safeUsername, password, date, scheduleView);
 			if (!res.ok) {
 				return { ok: false };
 			}
-
-			setScheduleOwner(safeUsername);
-			if (scheduleView === "week") {
-				const weekData = data as WeekResponse;
-				const cachedDays = weekData.days ?? [];
-				setWeeklyDays(attachScheduleDates(cachedDays));
-				writeWeekScheduleCache(safeUsername, weekData.weekStart, cachedDays);
-				setWeekCacheUpdatedAt(Date.now());
-				return { ok: true, total: weekData.total ?? 0 };
-			}
-			const dayData = data as QueryResponse;
-			setCourses(dayData.courses ?? []);
-			return { ok: true, total: dayData.total ?? dayData.courses.length };
+			const total = applyScheduleData(safeUsername, scheduleView, data);
+			return { ok: true, total };
 		} catch {
 			return { ok: false };
 		}
@@ -540,19 +419,17 @@ export default function Home() {
 	const onCourseSign = async (course: CourseItem) => {
 		const safeUsername = username.trim();
 		if (!safeUsername || !password) {
+			setQueryCollapsed(false);
 			updateActionStatus("error", "请先输入学号和密码");
 			return;
 		}
 
-		const courseDate = course.scheduleDate ?? date;
-		const classBegin = buildDateTimeFromClock(courseDate, extractClockTime(course.classBeginTime));
-		const classEnd = buildDateTimeFromClock(courseDate, extractClockTime(course.classEndTime));
-		if (!classBegin || !classEnd) {
+		const signWindow = getCourseSignWindow(course, date);
+		if (!signWindow) {
 			updateActionStatus("error", "课程时间信息异常，暂不支持直接签到");
 			return;
 		}
-		const now = Date.now() + (timeOffsetRef.current?.offset ?? 0);
-		if (now < classBegin.getTime() - 30 * 60 * 1000 || now > classEnd.getTime()) {
+		if (!isWithinSignWindow(signWindow, getCachedServerNow())) {
 			updateActionStatus("error", "当前不在签到时间（开课前30分钟至下课前可签到）");
 			return;
 		}
@@ -567,17 +444,17 @@ export default function Home() {
 			const res = await fetch("/api/course-uuid/sign", {
 				method: "POST",
 				headers: {
-					"Content-Type": "application/json"
+					"Content-Type": "application/json",
 				},
 				body: JSON.stringify({
 					username: safeUsername,
 					password,
 					courseSchedId: course.id,
-					timestamp: signTimestamp
-				})
+					timestamp: signTimestamp,
+				}),
 			});
 
-			const data = (await res.json()) as DirectSignResponse;
+			const data = (await res.json()) as Partial<DirectSignResponse>;
 
 			if (!res.ok || !data.success) {
 				updateActionStatus("error", data.message ?? "签到失败，请稍后重试");
@@ -589,10 +466,7 @@ export default function Home() {
 			if (refreshed.ok) {
 				updateActionStatus("success", `${data.message ?? "签到成功"}${signIdText}，课程状态已刷新`);
 			} else {
-				updateActionStatus(
-					"info",
-					`${data.message ?? "签到成功"}${signIdText}，但课程状态刷新失败，请手动查询`
-				);
+				updateActionStatus("info", `${data.message ?? "签到成功"}${signIdText}，但课程状态刷新失败，请手动查询`);
 			}
 		} catch {
 			updateActionStatus("error", "网络异常，签到请求未完成");
@@ -601,264 +475,295 @@ export default function Home() {
 		}
 	};
 
+	const stepDays = scheduleView === "week" ? 7 : 1;
+	const activeAccount = scheduleOwner || username.trim();
+
 	return (
-		<>
-			<div className="course-app">
-				<main className="course-shell">
-					{toast ? (
-						<div className={`toast-notification toast-notification--${toast.kind}`} role={toast.kind === "error" ? "alert" : "status"}>
-							<p>{toast.message}</p>
-							<button type="button" onClick={() => setToast(null)} aria-label="关闭提示">×</button>
+		<div className="course-app">
+			<main className="course-shell">
+				<ToastNotification toast={toast} onClose={() => setToast(null)} />
+
+				<header className="course-masthead">
+					<a href="#main-content" className="sr-only focus:not-sr-only skip-link">
+						跳到主要内容
+					</a>
+					<div className="course-masthead__brand">
+						<span className="course-masthead__mark" aria-hidden="true">
+							UCAS
+						</span>
+						<div>
+							<h1>课程签到</h1>
+							<p className="course-masthead__school">中国科学院大学</p>
 						</div>
-					) : null}
-						<header className="course-masthead">
-							<a href="#main-content" className="sr-only focus:not-sr-only skip-link">
-								跳到主要内容
-							</a>
-							<span className="course-masthead__mark" aria-hidden="true">UCAS</span>
-							<div>
-								<h1>课程签到</h1>
-								<p className="course-masthead__school">中国科学院大学</p>
-							</div>
-						</header>
-
-						<section
-							id="main-content"
-							className="course-workspace"
+					</div>
+					<div className="course-masthead__controls">
+						<button
+							type="button"
+							className={`account-chip autosign-pill ${autoSign.status?.state.authFailed ? "autosign-pill--error" : autoSign.authenticated && autoSign.status?.config.enabled ? "autosign-pill--active" : ""}`}
+							onClick={() => setAutoSignOpen(true)}
 						>
-							<form className="course-query" onSubmit={onSubmit} aria-labelledby="query-title">
-								<div className="course-query__heading">
-									<h2 id="query-title">查询课表</h2>
-									<GlassTabs<ScheduleView>
-										aria-label="课表查询范围"
-										options={SCHEDULE_VIEWS}
-										value={scheduleView}
-										onValueChange={changeScheduleView}
-										size="lg"
-										className="course-view-tabs"
-										highlightClassName="course-view-tabs__highlight"
-									/>
+							<span
+								className={`autosign-pill__dot ${autoSign.status?.state.authFailed ? "autosign-pill__dot--error" : autoSign.authenticated && autoSign.status?.config.enabled ? "autosign-pill__dot--on" : ""}`}
+								aria-hidden="true"
+							/>
+							<span>
+								自动签到
+								{autoSign.authenticated
+									? autoSign.status?.state.authFailed
+										? " · 熔断"
+										: autoSign.status?.config.enabled
+											? ` · ${autoSign.enabledCourseCount}门`
+											: " · 关"
+									: ""}
+							</span>
+						</button>
+						{hasAnyLoadedSchedule ? (
+							<button
+								type="button"
+								className={`account-chip ${!queryCollapsed ? "account-chip--active" : ""}`}
+								aria-expanded={!queryCollapsed}
+								onClick={() => setQueryCollapsed((prev) => !prev)}
+							>
+								<span className="account-chip__dot" aria-hidden="true" />
+								<span className="account-chip__text numeric-tabular" title={activeAccount || undefined}>
+									{formatAccountChipLabel(activeAccount)}
+								</span>
+								<span className="account-chip__caret" aria-hidden="true">
+									{queryCollapsed ? "▾" : "▴"}
+								</span>
+							</button>
+						) : null}
+						<ThemeToggle />
+					</div>
+				</header>
+
+				<section id="main-content" className="course-workspace">
+					<QueryForm
+						scheduleView={scheduleView}
+						username={username}
+						password={password}
+						showPassword={showPassword}
+						rememberCredentials={rememberCredentials}
+						date={date}
+						loading={loading}
+						collapsed={queryCollapsed}
+						canCollapse={hasAnyLoadedSchedule}
+						queryFeedback={queryFeedback}
+						onUsernameChange={setUsername}
+						onPasswordChange={setPassword}
+						onToggleShowPassword={() => setShowPassword((visible) => !visible)}
+						onRememberCredentialsChange={onRememberCredentialsChange}
+						onClearSavedCredentials={onClearSavedCredentials}
+						onDateChange={setDate}
+						onToggleCollapsed={() => setQueryCollapsed((prev) => !prev)}
+						onSubmit={onSubmit}
+					/>
+
+					{hasAnyLoadedSchedule ? (
+						<UpcomingCourseBar
+							summary={highlightSummary}
+							loading={loading}
+							signingCourseUuid={signingCourseUuid}
+							onCourseSign={onCourseSign}
+						/>
+					) : null}
+
+					<div className="course-timetable-card course-timetable">
+						<div className="schedule-section">
+							<div className="schedule-toolbar">
+								<div className="schedule-toolbar__heading">
+									<h2 className="numeric-tabular">{scheduleTitle.primary}</h2>
+									<span className="schedule-toolbar__year">{scheduleTitle.secondary}</span>
 								</div>
 
-								<div className="course-query__fields">
-									<div className="course-field">
-										<label htmlFor="student-id">学号</label>
-										<input
-											id="student-id"
-											className="course-input"
-											name="studentId"
-											value={username}
-											onChange={(event) => setUsername(event.target.value)}
-											autoComplete="username"
-											autoCapitalize="none"
-											spellCheck={false}
-											required
-										/>
+								<div className="schedule-toolbar__views">
+									<div className="view-segmented" role="radiogroup" aria-label="课表视图">
+										{SCHEDULE_VIEWS.map((option) => {
+											const checked = scheduleView === option.value;
+											return (
+												<button
+													key={option.value}
+													type="button"
+													role="radio"
+													aria-checked={checked}
+													className={`view-segmented__option ${checked ? "view-segmented__option--active" : ""}`}
+													onClick={() => changeScheduleView(option.value)}
+												>
+													{option.label}
+												</button>
+											);
+										})}
 									</div>
+								</div>
 
-									<div className="course-field">
-										<label htmlFor="student-password">密码</label>
-										<div className="course-password-control">
-											<input
-												id="student-password"
-												className="course-input"
-												type={showPassword ? "text" : "password"}
-												name="password"
-												value={password}
-												onChange={(event) => setPassword(event.target.value)}
-												autoComplete="current-password"
-												autoCapitalize="none"
-												autoCorrect="off"
-												spellCheck={false}
-												required
-											/>
-											<button
-												type="button"
-												className="course-password-toggle"
-												aria-controls="student-password"
-												aria-label={showPassword ? "隐藏密码" : "显示密码"}
-												onClick={() => setShowPassword((visible) => !visible)}
-											>
-												{showPassword ? "隐藏" : "显示"}
-											</button>
-										</div>
-									</div>
-
-									<div className="course-field date-field">
-										<label htmlFor="course-date">日期</label>
-										<div className="course-date-control">
-											<input
-												type="date"
-												id="course-date"
-												className="course-input course-date-input"
-												name="courseDate"
-												value={date}
-												onChange={(event) => setDate(event.target.value)}
-												required
-											/>
-											<button
-												type="button"
-												className="course-quiet-button course-today-button"
-												onClick={() => setDate(getTodayInputDate())}
-												aria-label="将查询日期设为今天"
-											>
-												今天
-											</button>
-										</div>
-									</div>
-
-									<GlassButton
-										material="tinted"
-										size="lg"
-										pull={false}
+								<div
+									className="schedule-nav-group schedule-toolbar__nav"
+									role="group"
+									aria-label={scheduleView === "week" ? "切换周次" : "切换日期"}
+								>
+									<button
+										type="button"
+										className="schedule-nav-btn"
 										disabled={loading}
-										className="course-query-submit"
-										type="submit"
-										aria-busy={loading}
+										aria-label={scheduleView === "week" ? "上一周" : "前一天"}
+										onClick={() => navigateDate(shiftInputDate(date, -stepDays))}
 									>
-										{loading ? "查询中…" : scheduleView === "week" ? "查询本周课表" : "查询当天课程"}
-									</GlassButton>
-								</div>
-								{queryFeedback && queryFeedback.kind !== "loading" ? (
-									<p
-										className="course-query__feedback"
-										role={queryFeedback.kind === "error" ? "alert" : "status"}
+										‹
+									</button>
+									<button
+										type="button"
+										className="schedule-nav-btn schedule-nav-btn--today"
+										disabled={loading}
+										onClick={() => navigateDate(todayDate)}
 									>
-										{queryFeedback.message}
-									</p>
-								) : null}
-								<div className="course-storage">
-									<div className="course-storage__row">
-										<label className="course-storage__toggle">
-											<input
-												type="checkbox"
-												checked={rememberCredentials}
-												aria-describedby={rememberCredentials ? "course-storage-help" : undefined}
-												onChange={(event) => onRememberCredentialsChange(event.target.checked)}
-											/>
-											<span>记住账号和密码</span>
-										</label>
-										{rememberCredentials ? (
-											<button type="button" className="course-quiet-button course-storage__clear" aria-label="清除本机保存的账号和密码" onClick={onClearSavedCredentials}>
-												清除保存
-											</button>
-										) : null}
-									</div>
-									{rememberCredentials ? <p className="course-storage__help" id="course-storage-help">仅保存在此浏览器，未额外加密。</p> : null}
+										{scheduleView === "week" ? "本周" : "今天"}
+									</button>
+									<button
+										type="button"
+										className="schedule-nav-btn"
+										disabled={loading}
+										aria-label={scheduleView === "week" ? "下一周" : "后一天"}
+										onClick={() => navigateDate(shiftInputDate(date, stepDays))}
+									>
+										›
+									</button>
 								</div>
 
-							</form>
+								<div className="schedule-toolbar__ops">
+									{scheduleView === "day" && hasCourses ? (
+										<input
+											className="focus-ring input-surface schedule-filter-input"
+											name="courseFilter"
+											aria-label="筛选课程"
+											value={keyword}
+											onChange={(e) => setKeyword(e.target.value)}
+											placeholder="筛选课程 / 教师"
+										/>
+									) : null}
 
-							<div className="panel query-workspace course-timetable rounded-2xl p-5 sm:p-6">
-								<div className="schedule-section mt-6 border-t border-[color:var(--line)] pt-5">
-									<div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-										<h2 className="font-[var(--font-serif)] text-2xl font-semibold">{scheduleView === "week" ? "本周课表" : "当日课表"}</h2>
-										{scheduleView === "day" && hasCourses ? (
-											<input
-												className="focus-ring input-surface min-h-11 w-full rounded-xl border border-[color:var(--line)] px-4 py-2 text-sm md:w-auto md:min-w-[230px]"
-												name="courseFilter"
-												aria-label="筛选课程"
-												value={keyword}
-												onChange={(e) => setKeyword(e.target.value)}
-												placeholder="输入课程名或教师姓名进行筛选"
-											/>
-										) : null}
-										{scheduleView === "week" ? (
-											<div className="weekly-cache-actions">
-												{weekCacheUpdatedAt ? <span>缓存：{formatCachedAt(weekCacheUpdatedAt)}</span> : null}
-												<button type="button" className="action-btn action-btn--secondary min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold" disabled={loading} onClick={() => void queryCourses(true)}>刷新本周</button>
-												<button type="button" className="action-btn action-btn--quiet min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold" onClick={onClearWeekCache}>清除本地缓存</button>
-											</div>
-										) : null}
-									</div>
+									<button
+										type="button"
+										className="course-quiet-button"
+										disabled={loading}
+										title={weekCacheUpdatedAt ? `上次同步 ${formatCachedAt(weekCacheUpdatedAt)}` : "刷新课表"}
+										onClick={() =>
+											void queryCourses({
+												targetView: scheduleView,
+												targetDate: date,
+												skipWeekCache: true,
+											})
+										}
+									>
+										{loading ? "同步中…" : "刷新"}
+									</button>
 
-									<div className="mt-4 space-y-3">
-										{scheduleView === "week" ? (
-											hasWeeklyCourses ? (
-												<div className="weekly-schedule-wrap" aria-label="本周课程时间表">
-													<div className="weekly-schedule-grid">
-														<div className="weekly-schedule-corner">节次</div>
-														{weeklyDays.map((day, index) => <div key={day.date} className={`weekly-schedule-day-header ${toDateInput(day.date) === date ? "weekly-schedule-day-header--today" : ""}`} style={{ gridColumn: index + 2 }}><strong>{formatWeekday(day.date)}</strong><span>{toDateInput(day.date).slice(5).replace("-", "/")}</span></div>)}
-														{PERIODS.map((period) => <div key={period.n} className="weekly-schedule-period" style={{ gridRow: period.n + 1 }}><strong>{period.n}</strong><span>{period.t}</span></div>)}
-														{PERIODS.flatMap((period) => weeklyDays.map((day, index) => <div key={`${day.date}-line-${period.n}`} className="weekly-schedule-line" style={{ gridColumn: index + 2, gridRow: period.n + 1 }} />))}
-														{weeklyDays.flatMap((day, dayIndex) => day.courses.map((course) => {
-															const range = getCoursePeriodRange(course);
-															if (!range) return null;
-															const signed = course.signStatus === "1";
-															const courseKey = `${day.date}-${course.id}-${course.uuid}`;
-															const signingThisCourse = signingCourseUuid === course.uuid;
-															return <article key={courseKey} style={{ gridColumn: dayIndex + 2, gridRow: `${range.start + 1} / ${range.end + 2}` }} className={`weekly-grid-course ${signed ? "weekly-grid-course--signed" : "weekly-grid-course--unsigned"}`}>
-																<div className="weekly-grid-course__content">
-																	<div><h3 title={course.courseName || ""}>{course.courseName || "--"}</h3><span>{signed ? "已签到" : "未签到"}</span></div>
-																	<p>{course.classroom || "教室待课表接口提供"}</p>
-																	<p>{course.teacherName || "--"}</p>
-																	<div className="course-card-actions">
-																		<button type="button" onClick={() => onCourseSign(course)} disabled={loading || signed || signingThisCourse} className="weekly-grid-course__action">{signed ? "已签到" : signingThisCourse ? "签到中..." : "点击签到"}</button>
-																		{renderCourseNote(course)}
-																	</div>
-																</div>
-															</article>;
-														}))}
-													</div>
-												</div>
-											) : <div className="clay-card rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-raised)] px-4 py-8 text-center text-sm text-[color:var(--green)]"><p>本周暂无课程数据</p>{queryAttempted ? <p className="mt-2 text-xs leading-5 text-[color:var(--muted)]">检查所选日期所在周是否为上课周，并确认学号与密码正确</p> : null}</div>
-										) : filteredCourses.length === 0 ? (
-											<div className="clay-card rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-raised)] px-4 py-8 text-center text-sm text-[color:var(--green)]">
-												<p>当天暂无课程数据</p>
-												{queryAttempted ? <p className="mt-2 text-xs leading-5 text-[color:var(--muted)]">{emptyHelpText}</p> : null}
-											</div>
-										) : (
-											<div className="daily-schedule-wrap overflow-x-auto rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-raised)]">
-												<div className="daily-schedule-header">
-													<span>节次</span>
-													{/* <span>{date} 当日课程</span> */}
-												</div>
-												<div className="daily-schedule-grid">
-													{PERIODS.map((period) => (
-														<div key={period.n} className="daily-schedule-period" style={{ gridRow: period.n }}>
-															<strong>第 {period.n} 节</strong>
-															<span>{period.t}</span>
-														</div>
-													))}
-													{PERIODS.map((period) => <div key={`line-${period.n}`} className="daily-schedule-line" style={{ gridRow: period.n }} />)}
-													{dailySchedule.scheduled.map(({ course, range }) => {
-														const signed = course.signStatus === "1";
-														const signingThisCourse = signingCourseUuid === course.uuid;
-														return (
-															<article key={`${course.id}-${course.uuid}`} style={{ gridRow: `${range.start} / ${range.end + 1}` }} className={`daily-schedule-course ${signed ? "daily-schedule-course--signed" : "daily-schedule-course--unsigned"}`}>
-																<div className="flex items-start justify-between gap-2"><h3>{course.courseName || "--"}</h3><span>{signed ? "已签到" : "未签到"}</span></div>
-																<p>{course.teacherName || "--"} · {course.classroom || "教室待课表接口提供"}</p>
-																<p>{formatCoursePeriods(course)}</p>
-																<div className="course-card-actions mt-3">
-																	<button type="button" onClick={() => onCourseSign(course)} disabled={loading || signed || signingThisCourse} className="action-btn action-btn--primary min-h-9 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60">{signingThisCourse ? "签到中..." : signed ? "已签到" : "签到"}</button>
-																	{renderCourseNote(course)}
-																</div>
-															</article>
-														);
-													})}
-												</div>
-											</div>
-										)}
-										{unmatchedCourses.length > 0 ? (
-											<section aria-label="未排入课表的课程" className="rounded-xl border border-[color:var(--line)] p-3 text-xs">
-												<p className="text-[color:var(--muted)]">以下课程的上课时间无法匹配至标准节次</p>
-												<ul className="mt-2 space-y-2">
-													{unmatchedCourses.map((course, index) => (
-														<li key={`${course.id}-${course.uuid}-${index}`} className="flex items-center justify-between gap-2">
-															<span>{course.courseName || "未命名课程"}</span>
-															{renderCourseNote(course)}
-														</li>
-													))}
-												</ul>
-											</section>
-										) : null}
-
-									</div>
+									{scheduleView === "week" && weekCacheUpdatedAt ? (
+										<button
+											type="button"
+											className="course-text-button"
+											onClick={onClearWeekCache}
+											title={`当前缓存于 ${formatCachedAt(weekCacheUpdatedAt)}`}
+										>
+											清缓存
+										</button>
+									) : null}
 								</div>
 							</div>
-							</section>
-					</main>
-			</div>
-		</>
+
+							<div className="schedule-body">
+								{scheduleView === "week" ? (
+									<WeeklyScheduleGrid
+										weeklyDays={weeklyDays}
+										account={scheduleOwner}
+										selectedDate={date}
+										todayDate={todayDate}
+										nowMs={serverNowMs}
+										loading={loading}
+										signingCourseUuid={signingCourseUuid}
+										queryAttempted={queryAttempted}
+										isAutoSignEnabled={autoSign.authenticated ? autoSign.isCourseEnabled : undefined}
+										onCourseSign={onCourseSign}
+										onCourseSelect={(course) => setSelectedCourseKey(`${course.id}-${course.uuid}`)}
+									/>
+								) : (
+									<DailyScheduleGrid
+										positioned={dailyLayout.positioned}
+										totalFilteredCount={filteredCourses.length}
+										account={scheduleOwner}
+										selectedDate={date}
+										todayDate={todayDate}
+										nowMs={serverNowMs}
+										loading={loading}
+										signingCourseUuid={signingCourseUuid}
+										queryAttempted={queryAttempted}
+										emptyHelpText={emptyHelpText}
+										isAutoSignEnabled={autoSign.authenticated ? autoSign.isCourseEnabled : undefined}
+										onCourseSign={onCourseSign}
+										onCourseSelect={(course) => setSelectedCourseKey(`${course.id}-${course.uuid}`)}
+									/>
+								)}
+								<UnmatchedCourses
+									courses={unmatchedCourses}
+									onCourseSelect={(course) => setSelectedCourseKey(`${course.id}-${course.uuid}`)}
+								/>
+							</div>
+
+							{hasAnyLoadedSchedule ? (
+								<p className="schedule-footnote">点击任意课程卡片可查看完整授课教师、签到窗口与编辑课程备注。</p>
+							) : null}
+						</div>
+					</div>
+				</section>
+
+				{selectedCourse ? (
+					<CourseDetailDialog
+						key={`${selectedCourse.id}-${selectedCourse.uuid}`}
+						course={selectedCourse}
+						account={scheduleOwner}
+						fallbackDate={date}
+						nowMs={serverNowMs}
+						loading={loading}
+						signingCourseUuid={signingCourseUuid}
+						autoSignUnlocked={autoSign.authenticated}
+						autoSignEnabled={autoSign.isCourseEnabled(selectedCourse)}
+						autoSignBusy={autoSign.busy}
+						onToggleAutoSign={(course, enabled) => {
+							void autoSign.toggleCourse(course, enabled).then((res) => {
+								if (!res.ok) {
+									updateActionStatus("error", res.message ?? "更新自动签到规则失败");
+								} else {
+									updateActionStatus(
+										"success",
+										enabled ? `已将「${course.courseName}」加入自动签到` : `已取消「${course.courseName}」自动签到`,
+									);
+								}
+							});
+						}}
+						onCourseSign={onCourseSign}
+						onClose={() => setSelectedCourseKey(null)}
+					/>
+				) : null}
+
+				{autoSignOpen ? (
+					<AutoSignDialog
+						initialized={autoSign.initialized}
+						authenticated={autoSign.authenticated}
+						status={autoSign.status}
+						busy={autoSign.busy}
+						availableCourses={allLoadedCourses}
+						currentUsername={username}
+						currentPassword={password}
+						onUnlockOrSetup={autoSign.unlockOrSetup}
+						onLock={autoSign.lock}
+						onUpdateConfig={autoSign.updateConfig}
+						onToggleCourse={autoSign.toggleCourse}
+						onRunNow={autoSign.runNow}
+						onTestFeishu={autoSign.testFeishu}
+						onRefresh={autoSign.refreshStatus}
+						onClose={() => setAutoSignOpen(false)}
+					/>
+				) : null}
+			</main>
+		</div>
 	);
 }

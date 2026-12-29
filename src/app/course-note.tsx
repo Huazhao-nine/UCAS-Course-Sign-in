@@ -1,29 +1,11 @@
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
-
-const NOTE_CHANGE_EVENT = "ucas-course-note-change";
-const MAX_NOTE_LENGTH = 4000;
-
-function subscribeToNotes(notify: () => void) {
-	window.addEventListener(NOTE_CHANGE_EVENT, notify);
-	window.addEventListener("storage", notify);
-	return () => {
-		window.removeEventListener(NOTE_CHANGE_EVENT, notify);
-		window.removeEventListener("storage", notify);
-	};
-}
-
-function readNote(storageKey: string): string {
-	try {
-		return window.localStorage.getItem(storageKey) ?? "";
-	} catch {
-		return "";
-	}
-}
-
-function emptyNote() {
-	return "";
-}
+import {
+	getCourseNoteStorageKey,
+	MAX_NOTE_LENGTH,
+	useCourseNote,
+	writeCourseNote,
+} from "@/lib/client/course-notes";
 
 type CourseNoteProps = {
 	account: string;
@@ -33,10 +15,8 @@ type CourseNoteProps = {
 };
 
 export function CourseNoteButton({ account, courseId, courseName, teacherName }: CourseNoteProps) {
-	// A session's id and uuid change from one lesson to the next.
-	const courseKey = courseId ? ["course", courseId] : ["name", courseName.trim(), teacherName.trim()];
-	const storageKey = `ucas-course-note-v1:${JSON.stringify([account, ...courseKey])}`;
-	const note = useSyncExternalStore(subscribeToNotes, () => readNote(storageKey), emptyNote);
+	const storageKey = getCourseNoteStorageKey(account, { courseId, courseName, teacherName });
+	const note = useCourseNote(account, { courseId, courseName, teacherName });
 	const [editing, setEditing] = useState(false);
 	const label = courseName || "未命名课程";
 
@@ -51,12 +31,25 @@ export function CourseNoteButton({ account, courseId, courseName, teacherName }:
 			>
 				{note ? "有备注" : "备注"}
 			</button>
-			{editing ? <CourseNoteEditor key={storageKey} storageKey={storageKey} courseName={label} initialNote={note} onClose={() => setEditing(false)} /> : null}
+			{editing ? (
+				<CourseNoteEditor
+					key={storageKey}
+					storageKey={storageKey}
+					courseName={label}
+					initialNote={note}
+					onClose={() => setEditing(false)}
+				/>
+			) : null}
 		</>
 	);
 }
 
-function CourseNoteEditor({ storageKey, courseName, initialNote, onClose }: {
+function CourseNoteEditor({
+	storageKey,
+	courseName,
+	initialNote,
+	onClose,
+}: {
 	storageKey: string;
 	courseName: string;
 	initialNote: string;
@@ -76,15 +69,10 @@ function CourseNoteEditor({ storageKey, courseName, initialNote, onClose }: {
 
 	function save(event: FormEvent<HTMLFormElement>) {
 		event.preventDefault();
-		try {
-			const note = draft.trim();
-			if (note) window.localStorage.setItem(storageKey, note);
-			else window.localStorage.removeItem(storageKey);
-		} catch {
+		if (!writeCourseNote(storageKey, draft)) {
 			setError("浏览器暂时无法保存备注，已保留当前输入，请重试。");
 			return;
 		}
-		window.dispatchEvent(new Event(NOTE_CHANGE_EVENT));
 		dialog.current?.close();
 	}
 
@@ -104,10 +92,22 @@ function CourseNoteEditor({ storageKey, courseName, initialNote, onClose }: {
 					onChange={(event) => setDraft(event.target.value)}
 				/>
 				<p id={helpId}>仅保存在当前浏览器。清空后保存可删除备注。</p>
-				{error ? <p className="course-note-dialog__error" role="alert">{error}</p> : null}
+				{error ? (
+					<p className="course-note-dialog__error" role="alert">
+						{error}
+					</p>
+				) : null}
 				<div className="course-note-dialog__actions">
-					<button type="button" className="action-btn action-btn--quiet min-h-10 rounded-lg px-4 text-sm" onClick={() => dialog.current?.close()}>取消</button>
-					<button type="submit" className="action-btn action-btn--primary min-h-10 rounded-lg px-4 text-sm font-semibold">保存备注</button>
+					<button
+						type="button"
+						className="action-btn action-btn--quiet min-h-10 rounded-lg px-4 text-sm"
+						onClick={() => dialog.current?.close()}
+					>
+						取消
+					</button>
+					<button type="submit" className="action-btn action-btn--primary min-h-10 rounded-lg px-4 text-sm font-semibold">
+						保存备注
+					</button>
 				</div>
 			</form>
 		</dialog>

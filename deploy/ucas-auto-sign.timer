@@ -1,0 +1,14 @@
+[Unit]
+Description=Run UCAS Course Auto Sign-in every 10 minutes during class hours (Asia/Shanghai)
+
+[Timer]
+# 北京时间 08:00 至 21:50 每 10 分钟触发一次；无待签课程时后端直接本地跳过（0 次上游请求）
+# 若系统 systemd 版本较旧不支持时区后缀，可先确认 timedatectl 为 Asia/Shanghai 后去掉末尾的 Asia/Shanghai
+OnCalendar=*-*-* 08..21:00/10:00 Asia/Shanghai
+RandomizedDelaySec=60s
+AccuracySec=15s
+Persistent=false
+Unit=ucas-auto-sign.service
+
+[Install]
+WantedBy=timers.target

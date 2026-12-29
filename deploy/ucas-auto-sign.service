@@ -1,0 +1,12 @@
+[Unit]
+Description=UCAS Course Auto Sign-in Trigger
+After=network-online.target ucas-course-sign.service
+Wants=ucas-course-sign.service
+
+[Service]
+Type=oneshot
+User=deploy
+WorkingDirectory=/www/wwwroot/ucas-course-sign-in
+ExecStart=/bin/bash /www/wwwroot/ucas-course-sign-in/deploy/trigger-auto-sign.sh
+StandardOutput=journal
+StandardError=journal
