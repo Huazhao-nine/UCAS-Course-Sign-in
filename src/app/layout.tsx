@@ -3,6 +3,8 @@ import { Noto_Sans_SC, Noto_Serif_SC } from "next/font/google";
 import Script from "next/script";
 import "./globals.css";
 
+export const dynamic = "force-dynamic";
+
 const notoSans = Noto_Sans_SC({
 	variable: "--font-noto-sans",
 	subsets: ["latin"],
