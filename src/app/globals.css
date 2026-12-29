@@ -1726,6 +1726,45 @@ body {
 	overflow: auto;
 }
 
+.autosign-plan-box {
+	padding-top: 0.55rem;
+	border-top: 1px solid var(--grid-line);
+}
+
+.autosign-plan-list {
+	display: grid;
+	gap: 0.35rem;
+}
+
+.autosign-plan-item {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.6rem;
+	padding: 0.42rem 0.6rem;
+	border: 1px solid var(--line);
+	border-radius: 0.55rem;
+	background: var(--surface-raised);
+}
+
+.autosign-plan-item__info {
+	min-width: 0;
+	display: grid;
+	gap: 0.06rem;
+}
+
+.autosign-plan-item__info span {
+	font-size: 0.78rem;
+	font-weight: 600;
+	color: var(--ink);
+	overflow-wrap: anywhere;
+}
+
+.autosign-plan-item__info small {
+	color: var(--muted);
+	font-size: 0.7rem;
+}
+
 .autosign-log-item {
 	padding: 0.5rem 0.65rem;
 	border: 1px solid var(--line);

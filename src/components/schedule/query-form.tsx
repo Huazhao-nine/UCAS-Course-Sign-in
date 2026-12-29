@@ -1,5 +1,4 @@
 import type { FormEvent } from "react";
-import { GlassButton } from "@/components/liquid-glass/glass-button";
 import { getTodayInputDate } from "@/lib/ucas/schedule";
 import type { ScheduleView } from "@/lib/ucas/types";
 import type { ToastState } from "./toast-notification";
@@ -142,17 +141,14 @@ export function QueryForm({
 					</div>
 				</div>
 
-				<GlassButton
-					material="tinted"
-					size="lg"
-					pull={false}
+				<button
 					disabled={loading}
-					className="course-query-submit"
+					className="action-btn action-btn--primary course-query-submit"
 					type="submit"
 					aria-busy={loading}
 				>
 					{loading ? "查询中…" : scheduleView === "week" ? "查询课表" : "查询当天"}
-				</GlassButton>
+				</button>
 			</div>
 
 			{queryFeedback && queryFeedback.kind !== "loading" ? (

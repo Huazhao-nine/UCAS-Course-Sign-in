@@ -2,7 +2,12 @@
 
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import type { AutoSignRunOutcome, AutoSignStatusPayload } from "@/lib/auto-sign/types";
-import { formatTeacherNames, getCourseRuleKey } from "@/lib/ucas/schedule";
+import {
+	formatBeijingClockHM,
+	formatCoursePeriods,
+	formatTeacherNames,
+	getCourseRuleKey,
+} from "@/lib/ucas/schedule";
 import type { CourseItem } from "@/lib/ucas/types";
 
 type AutoSignDialogProps = {
@@ -15,6 +20,7 @@ type AutoSignDialogProps = {
 	currentPassword: string;
 	onUnlockOrSetup: (secret: string) => Promise<{ ok: boolean; message?: string }>;
 	onLock: () => Promise<void>;
+	onChangePasscode: (newSecret: string) => Promise<{ ok: boolean; message: string }>;
 	onUpdateConfig: (patch: Record<string, unknown>) => Promise<{ ok: boolean; message?: string }>;
 	onToggleCourse: (
 		course: Pick<CourseItem, "courseId" | "courseName" | "teacherName">,
@@ -57,6 +63,7 @@ export function AutoSignDialog({
 	currentPassword,
 	onUnlockOrSetup,
 	onLock,
+	onChangePasscode,
 	onUpdateConfig,
 	onToggleCourse,
 	onRunNow,
@@ -74,6 +81,9 @@ export function AutoSignDialog({
 	const [feishuUrlDraft, setFeishuUrlDraft] = useState("");
 	const [feishuSecretDraft, setFeishuSecretDraft] = useState("");
 	const [editingFeishu, setEditingFeishu] = useState(false);
+	const [editingPasscode, setEditingPasscode] = useState(false);
+	const [newPasscodeDraft, setNewPasscodeDraft] = useState("");
+	const [confirmNewPasscodeDraft, setConfirmNewPasscodeDraft] = useState("");
 	const [feedback, setFeedback] = useState<{ kind: "info" | "success" | "error"; text: string } | null>(null);
 
 	useEffect(() => {
@@ -226,6 +236,26 @@ export function AutoSignDialog({
 		setFeedback({ kind: res.ok ? "success" : "error", text: res.message });
 	};
 
+	const handleChangePasscode = async (event: FormEvent<HTMLFormElement>) => {
+		event.preventDefault();
+		setFeedback(null);
+		if (newPasscodeDraft.trim().length < 4) {
+			setFeedback({ kind: "error", text: "新管理口令至少需要 4 个字符" });
+			return;
+		}
+		if (newPasscodeDraft !== confirmNewPasscodeDraft) {
+			setFeedback({ kind: "error", text: "两次输入的新口令不一致" });
+			return;
+		}
+		const res = await onChangePasscode(newPasscodeDraft);
+		setFeedback({ kind: res.ok ? "success" : "error", text: res.message });
+		if (res.ok) {
+			setNewPasscodeDraft("");
+			setConfirmNewPasscodeDraft("");
+			setEditingPasscode(false);
+		}
+	};
+
 	const config = status?.config;
 	const state = status?.state;
 	const secrets = status?.secrets;
@@ -346,12 +376,55 @@ export function AutoSignDialog({
 									type="button"
 									className="course-text-button"
 									disabled={busy}
+									onClick={() => setEditingPasscode((prev) => !prev)}
+								>
+									{editingPasscode ? "取消改口令" : "改口令"}
+								</button>
+								<button
+									type="button"
+									className="course-text-button"
+									disabled={busy}
 									onClick={() => void onLock()}
 								>
 									锁定退出
 								</button>
 							</div>
 						</div>
+
+						{editingPasscode ? (
+							<form className="autosign-card autosign-subform" onSubmit={handleChangePasscode}>
+								<div className="autosign-subform__grid">
+									<input
+										type="password"
+										className="course-input"
+										value={newPasscodeDraft}
+										onChange={(event) => setNewPasscodeDraft(event.target.value)}
+										placeholder="输入新管理口令（至少 4 位）"
+										autoComplete="new-password"
+										required
+									/>
+									<input
+										type="password"
+										className="course-input"
+										value={confirmNewPasscodeDraft}
+										onChange={(event) => setConfirmNewPasscodeDraft(event.target.value)}
+										placeholder="确认新管理口令"
+										autoComplete="new-password"
+										required
+									/>
+								</div>
+								<div className="autosign-subform__footer">
+									<span className="autosign-hint">修改后当前浏览器保持已解锁，其他设备需重新输入新口令</span>
+									<button
+										type="submit"
+										disabled={busy}
+										className="action-btn action-btn--secondary min-h-8 rounded-lg px-3.5 text-xs font-semibold"
+									>
+										更新口令
+									</button>
+								</div>
+							</form>
+						) : null}
 
 						{feedback ? (
 							<p className={`autosign-feedback autosign-feedback--${feedback.kind}`} role="status">
@@ -586,8 +659,8 @@ export function AutoSignDialog({
 
 							<div className="autosign-control-row">
 								<div>
-									<strong>提前签到窗口</strong>
-									<p>开课前多少分钟开始尝试（最多提前 30 分钟）</p>
+									<strong>随机签到窗口</strong>
+									<p>在开课前 N 分钟至开课前 1 分钟内随机选点签到</p>
 								</div>
 								<select
 									aria-label="提前签到分钟数"
@@ -598,7 +671,7 @@ export function AutoSignDialog({
 								>
 									{[5, 10, 15, 20, 25, 30].map((min) => (
 										<option key={min} value={min}>
-											开课前 {min} 分钟
+											开课前 {min} 分钟内随机
 										</option>
 									))}
 								</select>
@@ -699,9 +772,51 @@ export function AutoSignDialog({
 									disabled={busy || !secrets.credentialsConfigured}
 									onClick={() => void handleRunNow()}
 								>
-									{busy ? "检测中…" : "立即检测"}
+									{busy ? "检测中…" : state.todayScheduleFetchedAt ? "立即检测" : "同步并检测"}
 								</button>
 							</div>
+
+							{(() => {
+								const todayPlans = state.todaySchedule
+									.filter((course) => {
+										const key = getCourseRuleKey(course);
+										return (
+											enabledKeys.keys.has(key) ||
+											Boolean(course.courseId && enabledKeys.ids.has(course.courseId))
+										);
+									})
+									.map((course) => {
+										const signed =
+											course.signStatus === "1" ||
+											(course.id ? state.signedSchedIds.includes(course.id) : false);
+										const plannedIso = course.id ? state.plannedSignAtBySchedId[course.id] : undefined;
+										const plannedText = plannedIso ? formatBeijingClockHM(new Date(plannedIso)) : "";
+										return { course, signed, plannedText };
+									});
+
+								if (todayPlans.length === 0) return null;
+
+								return (
+									<div className="autosign-plan-box">
+										<p className="autosign-picker__label">今日已匹配课程的随机签到计划：</p>
+										<ul className="autosign-plan-list">
+											{todayPlans.map(({ course, signed, plannedText }) => (
+												<li key={`${course.id}-${course.uuid}`} className="autosign-plan-item">
+													<div className="autosign-plan-item__info">
+														<span>{course.courseName}</span>
+														<small className="numeric-tabular">{formatCoursePeriods(course)}</small>
+													</div>
+													<span
+														className={`autosign-log-tag numeric-tabular ${signed ? "autosign-log-tag--success" : "autosign-log-tag--pending"}`}
+													>
+														{signed ? "已签到" : plannedText ? `计划 ${plannedText}` : "待排期"}
+													</span>
+												</li>
+											))}
+										</ul>
+									</div>
+								);
+							})()}
 
 							{state.logs.length === 0 ? (
 								<p className="autosign-hint">暂无签到执行记录。</p>

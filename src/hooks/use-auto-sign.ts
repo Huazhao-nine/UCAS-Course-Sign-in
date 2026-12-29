@@ -92,6 +92,26 @@ export function useAutoSign() {
 		}
 	}, []);
 
+	const changePasscode = useCallback(async (newSecret: string): Promise<{ ok: boolean; message: string }> => {
+		setBusy(true);
+		try {
+			const res = await fetch("/api/auto-sign/auth", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ newSecret }),
+			});
+			const data = (await res.json().catch(() => ({}))) as { message?: string };
+			if (!res.ok) {
+				return { ok: false, message: data.message ?? "口令修改失败" };
+			}
+			return { ok: true, message: data.message ?? "管理口令已更新" };
+		} catch {
+			return { ok: false, message: "网络异常，口令未修改" };
+		} finally {
+			setBusy(false);
+		}
+	}, []);
+
 	const updateConfig = useCallback(
 		async (patch: Record<string, unknown>): Promise<{ ok: boolean; message?: string }> => {
 			setBusy(true);
@@ -206,6 +226,7 @@ export function useAutoSign() {
 		refreshStatus,
 		unlockOrSetup,
 		lock,
+		changePasscode,
 		updateConfig,
 		isCourseEnabled,
 		toggleCourse,

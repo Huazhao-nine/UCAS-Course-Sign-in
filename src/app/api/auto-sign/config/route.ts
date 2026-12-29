@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { isAuthorizedAutoSignRequest } from "@/lib/auto-sign/auth";
+import { ensurePlannedSignTimes } from "@/lib/auto-sign/runner";
 import { readMaskedSecrets, updateStoredSecrets, type UpdateSecretsPatch } from "@/lib/auto-sign/secrets";
 import { readAutoSignState, updateAutoSignConfig, updateAutoSignState } from "@/lib/auto-sign/store";
 import type { AutoSignCourseRule } from "@/lib/auto-sign/types";
@@ -152,14 +153,29 @@ export async function PUT(req: NextRequest) {
 		return next;
 	});
 
+	const leadMinutesChanged = typeof body.leadMinutes === "number" && Number.isFinite(body.leadMinutes);
 	let state = await readAutoSignState();
-	if (body.resetAuthFailed === true || updatedUcasPassword) {
-		state = await updateAutoSignState((current) => ({
-			...current,
-			authFailed: false,
-			authFailedAt: null,
-			authFailedMessage: null,
-		}));
+	if (body.resetAuthFailed === true || updatedUcasPassword || leadMinutesChanged || body.toggleCourse) {
+		const todayDate = getTodayInputDate();
+		state = await updateAutoSignState((current) => {
+			const basePlans = leadMinutesChanged ? {} : current.plannedSignAtBySchedId;
+			const { plans } = ensurePlannedSignTimes(
+				current.todaySchedule,
+				todayDate,
+				config.courses,
+				basePlans,
+				current.signedSchedIds,
+				config.leadMinutes,
+				Date.now(),
+			);
+			return {
+				...current,
+				plannedSignAtBySchedId: plans,
+				...(body.resetAuthFailed === true || updatedUcasPassword
+					? { authFailed: false, authFailedAt: null, authFailedMessage: null }
+					: {}),
+			};
+		});
 	}
 
 	return jsonWithHeaders(

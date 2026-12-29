@@ -28,9 +28,15 @@ import type {
 	AutoSignTrigger,
 } from "./types";
 
-const SCHEDULE_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const PRIMARY_TIMESTAMP_BUFFER_MS = 4000;
 const FALLBACK_TIMESTAMP_BUFFER_MS = 6000;
+const PRE_CLASS_FINISH_MARGIN_MS = 60 * 1000;
+const PENDING_RETRY_MIN_MS = 3 * 60 * 1000;
+const PENDING_RETRY_MAX_MS = 5 * 60 * 1000;
+const FAILED_RETRY_MIN_MS = 5 * 60 * 1000;
+const FAILED_RETRY_MAX_MS = 8 * 60 * 1000;
+const MAX_ATTEMPTS_PER_SESSION = 6;
+const IDLE_STATE_WRITE_INTERVAL_MS = 10 * 60 * 1000;
 const LATE_PENDING_ALERT_AFTER_BEGIN_MS = 15 * 60 * 1000;
 
 let activeRunPromise: Promise<AutoSignRunOutcome> | null = null;
@@ -39,7 +45,7 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function matchesEnabledCourses(course: CourseItem, rules: AutoSignCourseRule[]): boolean {
+export function matchesEnabledCourses(course: CourseItem, rules: AutoSignCourseRule[]): boolean {
 	if (rules.length === 0) return false;
 	const key = getCourseRuleKey(course);
 	return rules.some((rule) => {
@@ -49,13 +55,73 @@ function matchesEnabledCourses(course: CourseItem, rules: AutoSignCourseRule[]):
 	});
 }
 
+/**
+ * 为今日每一门已勾选且未签到的课程，在 [开课前 leadMinutes, 开课前 1 分钟] 之间
+ * 生成一个稳定的随机目标签到时间点，避免每周卡在固定整点触发。
+ */
+export function ensurePlannedSignTimes(
+	schedule: CourseItem[],
+	todayDate: string,
+	rules: AutoSignCourseRule[],
+	existingPlans: Record<string, string>,
+	signedSchedIds: readonly string[],
+	leadMinutes: number,
+	nowMs: number,
+): { plans: Record<string, string>; changed: boolean } {
+	const signedSet = new Set(signedSchedIds);
+	const leadMs = leadMinutes * 60 * 1000;
+	const plans: Record<string, string> = { ...existingPlans };
+	let changed = false;
+
+	for (const course of schedule) {
+		const schedId = course.id;
+		if (!schedId) continue;
+		if (!matchesEnabledCourses(course, rules)) continue;
+		if (course.signStatus === "1" || signedSet.has(schedId)) continue;
+
+		const window = getCourseSignWindow(course, todayDate, leadMs);
+		if (!window) continue;
+
+		const openMs = window.openAt.getTime();
+		const closeMs = window.closeAt.getTime();
+		if (nowMs > closeMs) continue;
+
+		const existingIso = plans[schedId];
+		const existingMs = existingIso ? Date.parse(existingIso) : Number.NaN;
+		if (Number.isFinite(existingMs) && existingMs >= openMs && existingMs <= closeMs) {
+			continue;
+		}
+
+		// 在 [max(开课前 leadMinutes, now), 开课前 1 分钟] 内均匀随机挑一秒
+		const preClassEndMs = Math.max(openMs, window.classBegin.getTime() - PRE_CLASS_FINISH_MARGIN_MS);
+		let chosenMs: number;
+		if (nowMs <= preClassEndMs) {
+			const lower = Math.max(openMs, nowMs);
+			const span = Math.max(0, preClassEndMs - lower);
+			chosenMs = lower + (span > 0 ? crypto.randomInt(0, span + 1) : 0);
+		} else {
+			// 已临近开课或已开课但未下课，立即补签
+			chosenMs = nowMs;
+		}
+
+		plans[schedId] = new Date(chosenMs).toISOString();
+		changed = true;
+	}
+
+	return { plans, changed };
+}
+
 function findDueCourses(
 	schedule: CourseItem[],
 	todayDate: string,
 	rules: AutoSignCourseRule[],
+	plans: Record<string, string>,
+	nextRetries: Record<string, string>,
+	attemptCounts: Record<string, number>,
 	signedSchedIds: readonly string[],
 	leadMinutes: number,
 	nowMs: number,
+	respectRandomPlan: boolean,
 ): Array<{ course: CourseItem; classBeginMs: number }> {
 	const signedSet = new Set(signedSchedIds);
 	const leadMs = leadMinutes * 60 * 1000;
@@ -70,11 +136,57 @@ function findDueCourses(
 		if (!window) continue;
 		if (!isWithinSignWindow(window, nowMs)) continue;
 
+		if (respectRandomPlan && course.id) {
+			if ((attemptCounts[course.id] ?? 0) >= MAX_ATTEMPTS_PER_SESSION) {
+				continue;
+			}
+
+			const plannedIso = plans[course.id];
+			const plannedMs = plannedIso ? Date.parse(plannedIso) : Number.NaN;
+			if (Number.isFinite(plannedMs) && nowMs < plannedMs) {
+				continue;
+			}
+
+			const retryIso = nextRetries[course.id];
+			const retryMs = retryIso ? Date.parse(retryIso) : Number.NaN;
+			if (Number.isFinite(retryMs) && nowMs < retryMs) {
+				continue;
+			}
+		}
+
 		due.push({ course, classBeginMs: window.classBegin.getTime() });
 	}
 
 	due.sort((a, b) => a.classBeginMs - b.classBeginMs);
 	return due;
+}
+
+function summarizeNextPlanned(
+	schedule: CourseItem[],
+	todayDate: string,
+	rules: AutoSignCourseRule[],
+	plans: Record<string, string>,
+	signedSchedIds: readonly string[],
+	nowMs: number,
+): string | null {
+	const signedSet = new Set(signedSchedIds);
+	const upcoming: Array<{ name: string; atMs: number }> = [];
+
+	for (const course of schedule) {
+		if (!course.id || !matchesEnabledCourses(course, rules)) continue;
+		if (course.signStatus === "1" || signedSet.has(course.id)) continue;
+		const plannedIso = plans[course.id];
+		const plannedMs = plannedIso ? Date.parse(plannedIso) : Number.NaN;
+		if (!Number.isFinite(plannedMs)) continue;
+		const window = getCourseSignWindow(course, todayDate);
+		if (window && nowMs > window.closeAt.getTime()) continue;
+		upcoming.push({ name: course.courseName || "课程", atMs: plannedMs });
+	}
+
+	if (upcoming.length === 0) return null;
+	upcoming.sort((a, b) => a.atMs - b.atMs);
+	const next = upcoming[0];
+	return `下一随机签到点：${next.name}（${formatBeijingClockHM(new Date(next.atMs))}）`;
 }
 
 function createLogEntry(entry: Omit<AutoSignLogEntry, "id" | "at">): AutoSignLogEntry {
@@ -91,12 +203,28 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 	const config = await readAutoSignConfig();
 	const state = await readAutoSignState();
 
-	const finishSkipped = async (reason: string, authFailed = false): Promise<AutoSignRunOutcome> => {
-		await updateAutoSignState((current) => ({
-			...current,
-			lastRunAt: ranAt,
-			lastRunSummary: reason,
-		}));
+	const finishSkipped = async (
+		reason: string,
+		options: { authFailed?: boolean; plans?: Record<string, string>; plansChanged?: boolean; forceWrite?: boolean } = {},
+	): Promise<AutoSignRunOutcome> => {
+		const authFailed = options.authFailed === true;
+		const lastRunMs = state.lastRunAt ? Date.parse(state.lastRunAt) : Number.NaN;
+		const shouldPersist =
+			options.forceWrite === true ||
+			options.plansChanged === true ||
+			trigger === "manual" ||
+			state.lastRunSummary !== reason ||
+			!Number.isFinite(lastRunMs) ||
+			Date.now() - lastRunMs >= IDLE_STATE_WRITE_INTERVAL_MS;
+
+		if (shouldPersist) {
+			await updateAutoSignState((current) => ({
+				...current,
+				...(options.plans ? { plannedSignAtBySchedId: options.plans } : {}),
+				lastRunAt: ranAt,
+				lastRunSummary: reason,
+			}));
+		}
 		return {
 			ok: !authFailed,
 			skipped: true,
@@ -118,7 +246,7 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 	}
 
 	if (state.authFailed) {
-		return finishSkipped("已触发 401 登录熔断，请检查服务器密码后在面板重置熔断", true);
+		return finishSkipped("已触发 401 登录熔断，请检查账号密码后在面板重置熔断", { authFailed: true });
 	}
 
 	if (trigger === "timer" && !config.enabled) {
@@ -134,28 +262,45 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 	}
 
 	const nowLocalMs = Date.now();
-	const cacheFetchedMs = state.todayScheduleFetchedAt ? Date.parse(state.todayScheduleFetchedAt) : Number.NaN;
-	const hasFreshSchedule =
-		state.todayDate === todayDate &&
-		Number.isFinite(cacheFetchedMs) &&
-		nowLocalMs - cacheFetchedMs < SCHEDULE_CACHE_TTL_MS;
+	const hasTodaySchedule = state.todayDate === todayDate && Boolean(state.todayScheduleFetchedAt);
 
-	// 定时触发且缓存新鲜时，先在本地预判窗口：无待签课程则 0 次请求 UCAS
-	if (trigger === "timer" && hasFreshSchedule) {
-		const cachedDue = findDueCourses(
+	// 定时每分钟轻检：当日课表已同步后全天复用缓存，未到随机目标点或处于冷却期时 0 次请求 UCAS
+	if (trigger === "timer" && hasTodaySchedule) {
+		const { plans, changed: plansChanged } = ensurePlannedSignTimes(
 			state.todaySchedule,
 			todayDate,
 			config.courses,
+			state.plannedSignAtBySchedId,
 			state.signedSchedIds,
 			config.leadMinutes,
 			nowLocalMs,
 		);
+		const cachedDue = findDueCourses(
+			state.todaySchedule,
+			todayDate,
+			config.courses,
+			plans,
+			state.nextRetryAtBySchedId,
+			state.attemptCountBySchedId,
+			state.signedSchedIds,
+			config.leadMinutes,
+			nowLocalMs,
+			true,
+		);
 		if (cachedDue.length === 0) {
-			return finishSkipped("当前无处于签到窗口的已选课程（已跳过上游请求）");
+			const nextHint = summarizeNextPlanned(
+				state.todaySchedule,
+				todayDate,
+				config.courses,
+				plans,
+				state.signedSchedIds,
+				nowLocalMs,
+			);
+			return finishSkipped(nextHint ?? "今日已选课程暂无待签任务", { plans, plansChanged });
 		}
 	}
 
-	// 需要同步课表或发起签到：单次登录复用 sessionId
+	// 需要同步课表或到达随机目标时间：单次登录复用 sessionId
 	let session;
 	try {
 		session = await loginUcas(username, password);
@@ -228,25 +373,53 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 		serverNowMs = Date.now();
 	}
 
-	const dueCourses = findDueCourses(
+	// 为今日匹配的未签课程生成/复用随机目标签到点
+	const { plans } = ensurePlannedSignTimes(
 		todaySchedule,
 		todayDate,
 		config.courses,
+		state.plannedSignAtBySchedId,
 		state.signedSchedIds,
 		config.leadMinutes,
 		serverNowMs,
 	);
 
+	// 定时触发严格按随机时间点执行；手动点击「立即检测」时对当前窗口内课程立即尝试
+	const dueCourses = findDueCourses(
+		todaySchedule,
+		todayDate,
+		config.courses,
+		plans,
+		state.nextRetryAtBySchedId,
+		state.attemptCountBySchedId,
+		state.signedSchedIds,
+		config.leadMinutes,
+		serverNowMs,
+		trigger === "timer",
+	);
+
 	if (dueCourses.length === 0) {
+		const nextHint = summarizeNextPlanned(
+			todaySchedule,
+			todayDate,
+			config.courses,
+			plans,
+			state.signedSchedIds,
+			serverNowMs,
+		);
 		const summary =
 			todaySchedule.length === 0
 				? "已同步今日课表：今天无课程"
-				: `已同步今日课表（共 ${todaySchedule.length} 门），当前无处于签到窗口的已选课程`;
+				: nextHint
+					? `已同步今日课表，${nextHint}`
+					: `已同步今日课表（共 ${todaySchedule.length} 门），今日无待签课程`;
+
 		await updateAutoSignState((current) => ({
 			...current,
 			todayDate,
 			todayScheduleFetchedAt: ranAt,
 			todaySchedule,
+			plannedSignAtBySchedId: plans,
 			lastRunAt: ranAt,
 			lastRunSummary: summary,
 		}));
@@ -266,6 +439,8 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 	const newLogs: AutoSignLogEntry[] = [];
 	const newlySignedIds = new Set<string>(state.signedSchedIds);
 	const alertedFailedIds = new Set<string>(state.alertedFailedSchedIds);
+	const nextRetries: Record<string, string> = { ...state.nextRetryAtBySchedId };
+	const attemptCounts: Record<string, number> = { ...state.attemptCountBySchedId };
 
 	let succeeded = 0;
 	let pending = 0;
@@ -273,7 +448,7 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 
 	for (let index = 0; index < dueCourses.length; index += 1) {
 		if (index > 0) {
-			const delayMs = 2000 + Math.floor(Math.random() * 2500);
+			const delayMs = 2000 + crypto.randomInt(0, 2501);
 			await sleep(delayMs);
 			try {
 				serverNowMs = await fetchServerTimestamp();
@@ -299,10 +474,11 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 			continue;
 		}
 
+		attemptCounts[schedId] = (attemptCounts[schedId] ?? 0) + 1;
+
 		try {
 			let outcome = await submitCourseSign(session, schedId, serverNowMs - PRIMARY_TIMESTAMP_BUFFER_MS);
 
-			// 时间戳被上游拒绝（ERRCODE=100）时重新校准并换 6s 缓冲重试一次
 			if (!outcome.body.success && outcome.errCode === "100") {
 				try {
 					serverNowMs = await fetchServerTimestamp();
@@ -315,6 +491,7 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 			if (outcome.body.success) {
 				succeeded += 1;
 				newlySignedIds.add(schedId);
+				delete nextRetries[schedId];
 				course.signStatus = "1";
 				const stuSignId = outcome.body.result.stuSignId || undefined;
 				newLogs.push(
@@ -350,7 +527,11 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 			const isPending = outcome.errCode === "101" || outcome.status === 409;
 			if (isPending) {
 				pending += 1;
-				const msg = outcome.body.message || "老师尚未开启签到，将在下个周期补签";
+				const cooldownMs = PENDING_RETRY_MIN_MS + crypto.randomInt(0, PENDING_RETRY_MAX_MS - PENDING_RETRY_MIN_MS + 1);
+				const retryAt = new Date(serverNowMs + cooldownMs);
+				nextRetries[schedId] = retryAt.toISOString();
+
+				const msg = `${outcome.body.message || "老师尚未开启签到"}（约 ${formatBeijingClockHM(retryAt)} 补签）`;
 				newLogs.push(
 					createLogEntry({
 						date: todayDate,
@@ -362,7 +543,6 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 					}),
 				);
 
-				// 超过开课后 15 分钟仍未签成功时发一次飞书提醒，避免漏签
 				const pastLateThreshold = serverNowMs >= classBeginMs + LATE_PENDING_ALERT_AFTER_BEGIN_MS;
 				if (config.notifyOnFailure && pastLateThreshold && !alertedFailedIds.has(schedId)) {
 					alertedFailedIds.add(schedId);
@@ -380,6 +560,8 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 			}
 
 			failed += 1;
+			const failCooldownMs = FAILED_RETRY_MIN_MS + crypto.randomInt(0, FAILED_RETRY_MAX_MS - FAILED_RETRY_MIN_MS + 1);
+			nextRetries[schedId] = new Date(serverNowMs + failCooldownMs).toISOString();
 			const failMsg = outcome.body.message || "签到失败";
 			newLogs.push(
 				createLogEntry({
@@ -406,6 +588,8 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 			}
 		} catch (error) {
 			failed += 1;
+			const errCooldownMs = FAILED_RETRY_MIN_MS + crypto.randomInt(0, FAILED_RETRY_MAX_MS - FAILED_RETRY_MIN_MS + 1);
+			nextRetries[schedId] = new Date(serverNowMs + errCooldownMs).toISOString();
 			const errMsg = error instanceof Error ? error.message : "签到请求网络异常";
 			newLogs.push(
 				createLogEntry({
@@ -427,6 +611,9 @@ async function executeAutoSign(trigger: AutoSignTrigger): Promise<AutoSignRunOut
 		todayDate,
 		todayScheduleFetchedAt: ranAt,
 		todaySchedule,
+		plannedSignAtBySchedId: plans,
+		nextRetryAtBySchedId: nextRetries,
+		attemptCountBySchedId: attemptCounts,
 		signedSchedIds: Array.from(newlySignedIds),
 		alertedFailedSchedIds: Array.from(alertedFailedIds),
 		lastRunAt: ranAt,

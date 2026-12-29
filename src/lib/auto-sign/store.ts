@@ -20,7 +20,7 @@ function getStatePath(): string {
 export function createDefaultConfig(): AutoSignConfig {
 	return {
 		enabled: false,
-		leadMinutes: 15,
+		leadMinutes: 10,
 		pausedDate: null,
 		courses: [],
 		notifyOnSuccess: true,
@@ -34,6 +34,9 @@ export function createDefaultState(todayDate = getTodayInputDate()): AutoSignSta
 		todayDate,
 		todayScheduleFetchedAt: null,
 		todaySchedule: [],
+		plannedSignAtBySchedId: {},
+		nextRetryAtBySchedId: {},
+		attemptCountBySchedId: {},
 		signedSchedIds: [],
 		alertedFailedSchedIds: [],
 		authFailed: false,
@@ -94,6 +97,28 @@ export function sanitizeConfig(raw: unknown): AutoSignConfig {
 	};
 }
 
+function sanitizeStringRecord(raw: unknown): Record<string, string> {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof k === "string" && typeof v === "string" && k && v) {
+			out[k] = v;
+		}
+	}
+	return out;
+}
+
+function sanitizeNumberRecord(raw: unknown): Record<string, number> {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const out: Record<string, number> = {};
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof k === "string" && typeof v === "number" && Number.isFinite(v) && v >= 0) {
+			out[k] = Math.floor(v);
+		}
+	}
+	return out;
+}
+
 function sanitizeState(raw: unknown): AutoSignState {
 	const today = getTodayInputDate();
 	const fallback = createDefaultState(today);
@@ -107,6 +132,9 @@ function sanitizeState(raw: unknown): AutoSignState {
 		todayDate: today,
 		todayScheduleFetchedAt: isSameDay && typeof obj.todayScheduleFetchedAt === "string" ? obj.todayScheduleFetchedAt : null,
 		todaySchedule: isSameDay && Array.isArray(obj.todaySchedule) ? (obj.todaySchedule as AutoSignState["todaySchedule"]) : [],
+		plannedSignAtBySchedId: isSameDay ? sanitizeStringRecord(obj.plannedSignAtBySchedId) : {},
+		nextRetryAtBySchedId: isSameDay ? sanitizeStringRecord(obj.nextRetryAtBySchedId) : {},
+		attemptCountBySchedId: isSameDay ? sanitizeNumberRecord(obj.attemptCountBySchedId) : {},
 		signedSchedIds: isSameDay && Array.isArray(obj.signedSchedIds)
 			? obj.signedSchedIds.filter((item): item is string => typeof item === "string")
 			: [],

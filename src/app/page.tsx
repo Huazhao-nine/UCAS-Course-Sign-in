@@ -755,6 +755,7 @@ export default function Home() {
 						currentPassword={password}
 						onUnlockOrSetup={autoSign.unlockOrSetup}
 						onLock={autoSign.lock}
+						onChangePasscode={autoSign.changePasscode}
 						onUpdateConfig={autoSign.updateConfig}
 						onToggleCourse={autoSign.toggleCourse}
 						onRunNow={autoSign.runNow}

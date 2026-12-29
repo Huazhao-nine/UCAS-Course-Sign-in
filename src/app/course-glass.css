@@ -347,13 +347,11 @@
 	min-inline-size: 7.75rem;
 	min-height: 2.65rem;
 	height: 2.65rem;
-	background-color: var(--glass-blue);
-	color: #ffffff;
-	box-shadow: 0 2px 8px rgb(37 99 235 / 24%);
-}
-
-.course-query-submit [data-glass-letter] {
-	animation: none;
+	padding-inline: 1.15rem;
+	border-radius: 0.65rem;
+	font-size: 0.88rem;
+	font-weight: 650;
+	white-space: nowrap;
 }
 
 .course-query-submit:disabled {

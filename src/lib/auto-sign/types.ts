@@ -38,6 +38,9 @@ export type AutoSignState = {
 	todayDate: string;
 	todayScheduleFetchedAt: string | null;
 	todaySchedule: CourseItem[];
+	plannedSignAtBySchedId: Record<string, string>;
+	nextRetryAtBySchedId: Record<string, string>;
+	attemptCountBySchedId: Record<string, number>;
 	signedSchedIds: string[];
 	alertedFailedSchedIds: string[];
 	authFailed: boolean;
