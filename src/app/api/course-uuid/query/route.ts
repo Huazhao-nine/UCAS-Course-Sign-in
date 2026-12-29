@@ -52,7 +52,7 @@ export async function POST(req: NextRequest) {
 			return jsonWithHeaders(weekSchedule, { status: 200 });
 		}
 
-		const courses = await fetchDaySchedule(session, date);
+		const courses = await fetchDaySchedule(session, date, { allowEmptyDay: true });
 		return jsonWithHeaders(
 			{
 				date,

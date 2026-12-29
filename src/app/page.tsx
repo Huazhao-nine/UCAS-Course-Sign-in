@@ -215,7 +215,7 @@ export default function Home() {
 			}),
 		});
 
-		const data = (await res.json()) as (QueryResponse | WeekResponse) & { message?: string };
+		const data = (await res.json().catch(() => ({}))) as (QueryResponse | WeekResponse) & { message?: string };
 		return { res, data };
 	};
 
@@ -454,7 +454,7 @@ export default function Home() {
 				}),
 			});
 
-			const data = (await res.json()) as Partial<DirectSignResponse>;
+			const data = (await res.json().catch(() => ({}))) as Partial<DirectSignResponse>;
 
 			if (!res.ok || !data.success) {
 				updateActionStatus("error", data.message ?? "签到失败，请稍后重试");
